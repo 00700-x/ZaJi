@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-13T10:00:00.000Z",
+  "categories": [
+    "开发工具",
+    "AI 与自动化",
+    "效率与自托管",
+    "前端与设计",
+    "网络与系统"
+  ],
+  "projects": [
+    {
+      "id": "proj-ripgrep",
+      "name": "ripgrep",
+      "repo": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep",
+      "homepage": "",
+      "category": "开发工具",
+      "summary": "极速命令行全文搜索工具（rg），自动遵守 .gitignore，比 grep 快一个数量级。",
+      "tags": ["CLI", "搜索", "Rust"],
+      "language": "Rust",
+      "stars": 50200,
+      "pinned": true,
+      "addedAt": "2026-12-13T09:00:00.000Z"
+    },
+    {
+      "id": "proj-lazygit",
+      "name": "lazygit",
+      "repo": "jesseduffield/lazygit",
+      "url": "https://github.com/jesseduffield/lazygit",
+      "homepage": "",
+      "category": "开发工具",
+      "summary": "终端里的交互式 Git UI，交互式 rebase、暂存单行代码、查看提交历史非常顺手。",
+      "tags": ["Git", "TUI", "终端"],
+      "language": "Go",
+      "stars": 55400,
+      "pinned": false,
+      "addedAt": "2026-12-13T08:50:00.000Z"
+    },
+    {
+      "id": "proj-ollama",
+      "name": "Ollama",
+      "repo": "ollama/ollama",
+      "url": "https://github.com/ollama/ollama",
+      "homepage": "https://ollama.com",
+      "category": "AI 与自动化",
+      "summary": "一键在本地运行开源大语言模型，提供兼容 OpenAI 的本地 API，适合隐私场景与离线实验。",
+      "tags": ["LLM", "本地部署", "API"],
+      "language": "Go",
+      "stars": 112000,
+      "pinned": true,
+      "addedAt": "2026-12-13T08:40:00.000Z"
+    },
+    {
+      "id": "proj-n8n",
+      "name": "n8n",
+      "repo": "n8n-io/n8n",
+      "url": "https://github.com/n8n-io/n8n",
+      "homepage": "https://n8n.io",
+      "category": "AI 与自动化",
+      "summary": "可视化工作流自动化引擎，支持接入各类 Webhook、数据库与 AI Agent 节点，可自托管。",
+      "tags": ["工作流", "自动化", "自托管"],
+      "language": "TypeScript",
+      "stars": 59800,
+      "pinned": false,
+      "addedAt": "2026-12-13T08:30:00.000Z"
+    },
+    {
+      "id": "proj-memos",
+      "name": "Memos",
+      "repo": "usememos/memos",
+      "url": "https://github.com/usememos/memos",
+      "homepage": "https://usememos.com",
+      "category": "效率与自托管",
+      "summary": "轻量级开源碎片笔记服务，支持 Markdown 与标签检索，Docker 单容器即可部署。",
+      "tags": ["笔记", "Markdown", "Docker"],
+      "language": "Go",
+      "stars": 36500,
+      "pinned": false,
+      "addedAt": "2026-12-13T08:20:00.000Z"
+    },
+    {
+      "id": "proj-excalidraw",
+      "name": "Excalidraw",
+      "repo": "excalidraw/excalidraw",
+      "url": "https://github.com/excalidraw/excalidraw",
+      "homepage": "https://excalidraw.com",
+      "category": "前端与设计",
+      "summary": "手绘风格的开源在线白板，画架构图、流程图、草图极快，支持本地存储和协作。",
+      "tags": ["白板", "架构图", "绘图"],
+      "language": "TypeScript",
+      "stars": 91300,
+      "pinned": false,
+      "addedAt": "2026-12-13T08:10:00.000Z"
+    },
+    {
+      "id": "proj-caddy",
+      "name": "Caddy",
+      "repo": "caddyserver/caddy",
+      "url": "https://github.com/caddyserver/caddy",
+      "homepage": "https://caddyserver.com",
+      "category": "网络与系统",
+      "summary": "现代 Web 服务器与反向代理，原生自动签发和续期 HTTPS 证书，配置比 Nginx 简洁得多。",
+      "tags": ["反代", "HTTPS", "服务器"],
+      "language": "Go",
+      "stars": 60800,
+      "pinned": false,
+      "addedAt": "2026-12-13T08:00:00.000Z"
+    }
+  ]
+}

@@ -418,7 +418,7 @@ function renderProjects() {
       const starsHtml =
         p.stars > 0
           ? `<span class="stars-meta" title="GitHub Stars">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
               </svg>
               ${formatStars(p.stars)}
@@ -442,11 +442,7 @@ function renderProjects() {
             <div class="card-title-row">
               ${
                 p.pinned
-                  ? `<span class="pin-indicator" title="已置顶" aria-label="已置顶">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M16 3H8v2l2 2v5l-3 3v2h4v4l1 1 1-1v-4h4v-2l-3-3V7l2-2V3z"/>
-                      </svg>
-                    </span>`
+                  ? `<span class="pin-plate" title="已置顶">置顶</span>`
                   : ''
               }
               <h2 class="card-title">
@@ -462,21 +458,21 @@ function renderProjects() {
 
           <div class="card-actions">
             <button type="button" class="card-icon-btn ${p.pinned ? 'pinned' : ''}" data-action="pin" data-id="${escapeHtml(p.id)}" title="${p.pinned ? '取消置顶' : '置顶项目'}" aria-label="${p.pinned ? '取消置顶' : '置顶项目'}">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="${p.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="${p.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
                 <line x1="12" y1="17" x2="12" y2="22" />
-                <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
+                <path d="M5 17h14v-2l-2-2V6h1V4H6v2h1v7l-2 2Z" />
               </svg>
             </button>
             <button type="button" class="card-icon-btn" data-action="edit" data-id="${escapeHtml(p.id)}" title="编辑项目" aria-label="编辑项目">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M17 3l4 4L8 20H4v-4Z" />
               </svg>
             </button>
             <button type="button" class="card-icon-btn danger" data-action="delete" data-id="${escapeHtml(p.id)}" title="删除项目" aria-label="删除项目">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
                 <path d="M3 6h18" />
-                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
-                <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                <path d="M19 6v14H5V6" />
+                <path d="M9 6V3h6v3" />
               </svg>
             </button>
           </div>
@@ -498,12 +494,7 @@ function renderProjects() {
                 ? `<a class="card-ext-link" href="${safeHomepage}" target="_blank" rel="noopener noreferrer">官网</a>`
                 : ''
             }
-            <a class="card-ext-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">
-              GitHub
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M7 7h10v10" /><path d="M7 17 17 7" />
-              </svg>
-            </a>
+            <a class="card-ext-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
           </div>
         </div>
       </article>`;
@@ -748,7 +739,7 @@ function renderCategoryManageList() {
           ${escapeHtml(cat)}
           <span class="category-manage-count">${count}</span>
         </span>
-        <button type="button" class="btn btn-danger-ghost" data-delete-category="${escapeHtml(cat)}" style="height:28px;padding:0 8px;font-size:12px;">
+        <button type="button" class="btn btn-danger-ghost cat-del-btn" data-delete-category="${escapeHtml(cat)}">
           删除
         </button>
       </li>`;

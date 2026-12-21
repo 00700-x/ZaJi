@@ -23,7 +23,12 @@
   <script>
     // Apply saved or system theme before paint to prevent flash
     (function () {
-      const saved = localStorage.getItem('zaji-theme');
+      let saved = null;
+      try {
+        saved = localStorage.getItem('zaji-theme');
+      } catch {
+        // Ignore storage errors in strict privacy mode
+      }
       const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
       const theme = saved || (prefersDark ? 'dark' : 'light');
       document.documentElement.setAttribute('data-theme', theme);
@@ -57,7 +62,7 @@
             <span class="btn-label">分类</span>
           </button>
 
-          <button type="button" id="btn-data-menu" class="btn btn-nav" title="导入或导出 JSON 备份">
+          <button type="button" id="btn-data-menu" class="btn btn-nav" title="备份、批量导入与同步">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
               <path d="M12 3v12" />
               <polyline points="7 11 12 16 17 11" />
@@ -91,6 +96,19 @@
 
     <!-- Main Content -->
     <main class="main-container">
+      <!-- Remote Sync Notice Banner (only visible when local edits conflict with newer repo data) -->
+      <section id="sync-banner" class="sync-banner" role="status" aria-live="polite" hidden>
+        <div class="sync-banner-text">
+          <strong>仓库数据已更新</strong>
+          <span id="sync-banner-desc">检测到 data/projects.json 有比本地更晚的修改。</span>
+        </div>
+        <div class="sync-banner-actions">
+          <button type="button" id="btn-sync-merge" class="btn btn-secondary btn-sm">合并远端新增</button>
+          <button type="button" id="btn-sync-replace" class="btn btn-ghost btn-sm">使用仓库最新</button>
+          <button type="button" id="btn-sync-dismiss" class="btn btn-ghost btn-sm">忽略</button>
+        </div>
+      </section>
+
       <!-- Search & Controls Bar -->
       <section class="controls-bar" aria-label="检索与筛选">
         <div class="search-box">
@@ -114,6 +132,7 @@
             <select id="sort-select" class="select-control" aria-label="排序方式">
               <option value="pinned-newest">置顶优先，最新添加</option>
               <option value="stars">按 Star 数降序</option>
+              <option value="pushed">按最近更新</option>
               <option value="name">按名称 A 到 Z</option>
               <option value="newest">仅按最新添加</option>
             </select>
@@ -142,16 +161,46 @@
         </div>
       </section>
 
-      <!-- Category Strip (Joined Wayfind Cells) + Active Filter Chips -->
-      <section class="filter-strip" aria-label="分类导航">
-        <div id="category-tabs" class="category-tabs" role="tablist"></div>
+      <!-- Category Strip (Joined Wayfind Cells) + Status/Language/Tag Filters -->
+      <section class="filter-strip" aria-label="分类与筛选">
+        <div class="filter-row">
+          <div id="category-tabs" class="category-tabs" role="tablist"></div>
+
+          <div class="filter-tools">
+            <label for="status-select" class="sr-only">按使用状态筛选</label>
+            <select id="status-select" class="select-control select-sm" aria-label="按使用状态筛选">
+              <option value="ALL">全部状态</option>
+              <option value="active">在用</option>
+              <option value="todo">待试</option>
+              <option value="backup">备用</option>
+              <option value="deprecated">弃用</option>
+            </select>
+
+            <label for="language-select" class="sr-only">按编程语言筛选</label>
+            <select id="language-select" class="select-control select-sm" aria-label="按编程语言筛选">
+              <option value="ALL">全部语言</option>
+            </select>
+
+            <button
+              type="button"
+              id="btn-toggle-tags"
+              class="btn btn-ghost btn-sm"
+              aria-expanded="false"
+              aria-controls="tag-bar"
+            >
+              标签筛选
+            </button>
+          </div>
+        </div>
+
+        <div id="tag-bar" class="tag-bar" hidden></div>
         <div id="active-filters" class="active-filters" hidden></div>
       </section>
 
       <!-- Results Summary Bar -->
       <div class="results-meta">
         <span id="results-count" class="results-count">正在加载…</span>
-        <span id="storage-hint" class="storage-hint">保存在当前浏览器，点击「备份」可导出至仓库 data/projects.json</span>
+        <span id="storage-hint" class="storage-hint">直接读取仓库 data/projects.json</span>
       </div>
 
       <!-- Project Grid / List -->
@@ -213,7 +262,11 @@
               自动获取
             </button>
           </div>
-          <p id="fetch-status" class="field-hint">粘贴链接后点击「自动获取」，可自动填充名称、语言、Star 数与标签。</p>
+          <p id="fetch-status" class="field-hint">粘贴链接后点击「自动获取」，可填充名称、语言、Star、协议、更新时间与标签。</p>
+          <div id="duplicate-notice" class="duplicate-notice" hidden>
+            <span id="duplicate-notice-text">该仓库已在收藏夹中。</span>
+            <button type="button" id="btn-edit-existing" class="btn btn-ghost btn-sm">编辑已有项</button>
+          </div>
         </div>
 
         <div class="form-row">
@@ -238,9 +291,22 @@
           ></textarea>
         </div>
 
-        <div class="form-group">
-          <label for="field-tags">标签（用逗号或空格分隔）</label>
-          <input type="text" id="field-tags" placeholder="例如 CLI, Rust, 搜索" />
+        <div class="form-row">
+          <div class="form-group">
+            <label for="field-tags">标签（用逗号或空格分隔）</label>
+            <input type="text" id="field-tags" placeholder="例如 CLI, Rust, 搜索" />
+          </div>
+
+          <div class="form-group">
+            <label for="field-status">使用状态</label>
+            <select id="field-status">
+              <option value="todo">待试</option>
+              <option value="active">在用</option>
+              <option value="backup">备用</option>
+              <option value="deprecated">弃用</option>
+              <option value="">不标记</option>
+            </select>
+          </div>
         </div>
 
         <div class="form-row form-row-3">
@@ -255,15 +321,33 @@
           </div>
 
           <div class="form-group">
-            <label for="field-homepage">官网或文档</label>
-            <input type="url" id="field-homepage" placeholder="https://example.com" />
+            <label for="field-license">开源协议</label>
+            <input type="text" id="field-license" placeholder="如 MIT" />
           </div>
         </div>
 
-        <label class="checkbox-row">
-          <input type="checkbox" id="field-pinned" />
-          <span>置顶此项目（在列表中优先展示）</span>
-        </label>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="field-homepage">官网或文档</label>
+            <input type="url" id="field-homepage" placeholder="https://example.com" />
+          </div>
+
+          <div class="form-group">
+            <label for="field-pushed-at">最近更新日期</label>
+            <input type="date" id="field-pushed-at" />
+          </div>
+        </div>
+
+        <div class="checkbox-group">
+          <label class="checkbox-row">
+            <input type="checkbox" id="field-pinned" />
+            <span>置顶此项目（在列表中优先展示）</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="field-archived" />
+            <span>已归档（仓库已停止维护）</span>
+          </label>
+        </div>
 
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-modal="project-modal">取消</button>
@@ -292,16 +376,16 @@
         </form>
 
         <ul id="category-manage-list" class="category-manage-list"></ul>
-        <p class="field-hint">删除分类时，该分类下已有项目会自动归入「未分类」。</p>
+        <p class="field-hint">支持直接重命名分类；删除分类时，其下项目会自动归入「未分类」。</p>
       </div>
     </div>
   </div>
 
   <!-- Modal: Data Import / Export / Sync -->
   <div id="data-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="data-modal-title" hidden>
-    <div class="modal-panel modal-sm">
+    <div class="modal-panel modal-md">
       <div class="modal-header">
-        <h2 id="data-modal-title">数据备份与同步</h2>
+        <h2 id="data-modal-title">数据备份、同步与批量工具</h2>
         <button type="button" class="btn btn-icon modal-close" data-close-modal="data-modal" aria-label="关闭弹窗">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
             <path d="M18 6L6 18" /><path d="M6 6l12 12" />
@@ -312,8 +396,31 @@
       <div class="modal-body data-actions-body">
         <div class="data-card">
           <div class="data-card-info">
+            <h3>从 GitHub 公开 Star 批量导入</h3>
+            <p>读取指定用户的公开 Star 仓库（最多 300 个），自动去重并填充语言、Star、协议与最近更新时间。</p>
+          </div>
+          <form id="star-import-form" class="input-with-btn">
+            <input type="text" id="input-star-username" placeholder="GitHub 用户名，如 00700-x" value="00700-x" required />
+            <button type="submit" id="btn-import-stars" class="btn btn-secondary">导入 Star</button>
+          </form>
+          <p id="star-import-status" class="field-hint" hidden></p>
+        </div>
+
+        <div class="data-card">
+          <div class="data-card-info">
+            <h3>刷新所有仓库元数据</h3>
+            <p>重新从 GitHub 拉取 Star 数、语言、开源协议、最近更新与归档状态（匿名请求限 60 次/小时）。</p>
+          </div>
+          <div class="data-card-btns">
+            <button type="button" id="btn-refresh-meta" class="btn btn-secondary">一键刷新元数据</button>
+          </div>
+          <p id="refresh-meta-status" class="field-hint" hidden></p>
+        </div>
+
+        <div class="data-card">
+          <div class="data-card-info">
             <h3>导出为 projects.json</h3>
-            <p>下载当前完整收藏列表。将其替换到仓库的 <code>data/projects.json</code> 并推送，即可在所有设备永久同步。</p>
+            <p>下载当前完整收藏列表。替换到仓库 <code>data/projects.json</code> 并推送，即可在所有设备永久同步。</p>
           </div>
           <div class="data-card-btns">
             <button type="button" id="btn-export-json" class="btn btn-primary">下载 JSON</button>
@@ -341,7 +448,7 @@
         <div class="data-card">
           <div class="data-card-info">
             <h3>重置为仓库默认数据</h3>
-            <p>重新拉取 <code>data/projects.json</code>，清除当前浏览器的本地修改。</p>
+            <p>清除当前浏览器的本地修改，恢复直接读取仓库 <code>data/projects.json</code>。</p>
           </div>
           <div class="data-card-btns">
             <button type="button" id="btn-reset-default" class="btn btn-danger-ghost">恢复仓库默认</button>

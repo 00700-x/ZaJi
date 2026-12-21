@@ -1,12 +1,21 @@
 /**
- * ZaJi · GitHub Open-Source Project Collector
- * Pure ES Module — LocalStorage persistence + Repo JSON seed + GitHub API auto-fetch
+ * ZaJi GitHub Open-Source Project Collector
+ * Pure ES Module — Repo JSON seed + dirty-aware LocalStorage sync + GitHub API tools
  */
 
 const STORAGE_KEY = 'zaji-oss-collection-v1';
 const THEME_KEY = 'zaji-theme';
 const VIEW_KEY = 'zaji-view-mode';
 const UNCATEGORIZED = '未分类';
+
+const STATUS_LABELS = {
+  active: '在用',
+  todo: '待试',
+  backup: '备用',
+  deprecated: '弃用',
+};
+
+const VALID_STATUSES = new Set(Object.keys(STATUS_LABELS));
 
 const LANGUAGE_COLORS = {
   TypeScript: '#3178c6',
@@ -31,25 +40,76 @@ const LANGUAGE_COLORS = {
   Zig: '#ec915c',
 };
 
+/* ==========================================================================
+   Safe Storage Helpers
+   ========================================================================== */
+
+function storageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function storageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const state = {
   categories: [],
   projects: [],
   activeCategory: 'ALL',
+  activeStatus: 'ALL',
+  activeLanguage: 'ALL',
   activeTag: null,
+  tagBarOpen: false,
   searchQuery: '',
+  isComposing: false,
   sortBy: 'pinned-newest',
-  viewMode: localStorage.getItem(VIEW_KEY) || 'grid',
+  viewMode: storageGet(VIEW_KEY) || 'grid',
+  hasLocalChanges: false,
+  baseUpdatedAt: '',
+  pendingRemoteSeed: null,
+  renamingCategory: null,
+  duplicateProjectId: null,
+  lastFocusedElement: null,
 };
 
 // DOM References
 const el = {
+  syncBanner: document.getElementById('sync-banner'),
+  syncBannerDesc: document.getElementById('sync-banner-desc'),
+  btnSyncMerge: document.getElementById('btn-sync-merge'),
+  btnSyncReplace: document.getElementById('btn-sync-replace'),
+  btnSyncDismiss: document.getElementById('btn-sync-dismiss'),
+
   searchInput: document.getElementById('search-input'),
   sortSelect: document.getElementById('sort-select'),
+  statusSelect: document.getElementById('status-select'),
+  languageSelect: document.getElementById('language-select'),
+  btnToggleTags: document.getElementById('btn-toggle-tags'),
+  tagBar: document.getElementById('tag-bar'),
   btnViewGrid: document.getElementById('btn-view-grid'),
   btnViewList: document.getElementById('btn-view-list'),
   categoryTabs: document.getElementById('category-tabs'),
   activeFilters: document.getElementById('active-filters'),
   resultsCount: document.getElementById('results-count'),
+  storageHint: document.getElementById('storage-hint'),
   projectsContainer: document.getElementById('projects-container'),
   emptyState: document.getElementById('empty-state'),
   emptyTitle: document.getElementById('empty-title'),
@@ -71,12 +131,19 @@ const el = {
   fieldCategory: document.getElementById('field-category'),
   fieldSummary: document.getElementById('field-summary'),
   fieldTags: document.getElementById('field-tags'),
+  fieldStatus: document.getElementById('field-status'),
   fieldLanguage: document.getElementById('field-language'),
   fieldStars: document.getElementById('field-stars'),
+  fieldLicense: document.getElementById('field-license'),
   fieldHomepage: document.getElementById('field-homepage'),
+  fieldPushedAt: document.getElementById('field-pushed-at'),
   fieldPinned: document.getElementById('field-pinned'),
+  fieldArchived: document.getElementById('field-archived'),
   btnFetchGithub: document.getElementById('btn-fetch-github'),
   fetchStatus: document.getElementById('fetch-status'),
+  duplicateNotice: document.getElementById('duplicate-notice'),
+  duplicateNoticeText: document.getElementById('duplicate-notice-text'),
+  btnEditExisting: document.getElementById('btn-edit-existing'),
 
   // Category Modal
   categoryModal: document.getElementById('category-modal'),
@@ -86,6 +153,12 @@ const el = {
 
   // Data Modal
   dataModal: document.getElementById('data-modal'),
+  starImportForm: document.getElementById('star-import-form'),
+  inputStarUsername: document.getElementById('input-star-username'),
+  btnImportStars: document.getElementById('btn-import-stars'),
+  starImportStatus: document.getElementById('star-import-status'),
+  btnRefreshMeta: document.getElementById('btn-refresh-meta'),
+  refreshMetaStatus: document.getElementById('refresh-meta-status'),
   btnExportJson: document.getElementById('btn-export-json'),
   btnCopyJson: document.getElementById('btn-copy-json'),
   inputImportMerge: document.getElementById('input-import-merge'),
@@ -96,7 +169,7 @@ const el = {
 };
 
 /* ==========================================================================
-   Utilities
+   Utilities & Security Validation
    ========================================================================== */
 
 function escapeHtml(str = '') {
@@ -108,18 +181,48 @@ function escapeHtml(str = '') {
     .replaceAll("'", '&#39;');
 }
 
+function sanitizeUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 function formatStars(num) {
   const n = Number(num) || 0;
-  if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
 }
 
+function formatRelativeDate(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const diffDays = Math.floor((Date.now() - date.getTime()) / 86400000);
+  if (diffDays <= 0) return '今天';
+  if (diffDays < 30) return `${diffDays} 天前`;
+  if (diffDays < 365) return `${Math.floor(diffDays / 30)} 个月前`;
+  return date.toISOString().slice(0, 7);
+}
+
+function toDateInputValue(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toISOString().slice(0, 10);
+}
+
 function parseGithubInput(raw) {
-  const input = raw.trim();
+  const input = String(raw || '').trim();
   if (!input) return null;
 
-  // Match full URL like https://github.com/owner/repo(/...)
   const urlMatch = input.match(
     /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/.*)?$/i
   );
@@ -129,7 +232,6 @@ function parseGithubInput(raw) {
     return { owner, repo, fullName: `${owner}/${repo}`, url: `https://github.com/${owner}/${repo}` };
   }
 
-  // Match owner/repo shorthand
   const shortMatch = input.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
   if (shortMatch) {
     const owner = shortMatch[1];
@@ -144,7 +246,7 @@ function parseTags(raw) {
   if (!raw) return [];
   return [
     ...new Set(
-      raw
+      String(raw)
         .split(/[,，\s]+/)
         .map((t) => t.trim())
         .filter(Boolean)
@@ -159,6 +261,14 @@ function getLangColor(lang) {
 
 function generateId() {
   return `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function getDedupKey(project) {
+  const repo = String(project.repo || '').trim().toLowerCase();
+  if (repo) return `repo:${repo}`;
+  const url = sanitizeUrl(project.url).toLowerCase().replace(/\/+$/, '');
+  if (url) return `url:${url}`;
+  return `name:${String(project.name || '').trim().toLowerCase()}`;
 }
 
 function showToast(message, options = {}) {
@@ -184,31 +294,47 @@ function showToast(message, options = {}) {
   el.toastContainer.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = '0';
-    toast.style.transition = 'opacity 200ms ease';
-    setTimeout(() => toast.remove(), 220);
+    toast.style.transition = 'opacity 180ms ease';
+    setTimeout(() => toast.remove(), 200);
   }, options.duration || 3200);
 }
 
 /* ==========================================================================
-   Persistence & Seed Data
+   Persistence & Smart Repo Sync
    ========================================================================== */
+
+function normalizeLicense(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value === 'NOASSERTION') return '';
+  return value;
+}
 
 function normalizeDataset(raw) {
   const projects = Array.isArray(raw?.projects)
-    ? raw.projects.map((p) => ({
-        id: p.id || generateId(),
-        name: String(p.name || '').trim() || '未命名项目',
-        repo: String(p.repo || '').trim(),
-        url: String(p.url || '').trim(),
-        homepage: String(p.homepage || '').trim(),
-        category: String(p.category || '').trim() || UNCATEGORIZED,
-        summary: String(p.summary || '').trim(),
-        tags: Array.isArray(p.tags) ? p.tags.map((t) => String(t).trim()).filter(Boolean) : [],
-        language: String(p.language || '').trim(),
-        stars: Number(p.stars) || 0,
-        pinned: Boolean(p.pinned),
-        addedAt: p.addedAt || new Date().toISOString(),
-      }))
+    ? raw.projects.map((p) => {
+        const parsed = parseGithubInput(p.repo || p.url || '');
+        const safeUrl = sanitizeUrl(p.url) || (parsed ? parsed.url : '');
+        const safeHomepage = sanitizeUrl(p.homepage);
+        const status = VALID_STATUSES.has(p.status) ? p.status : '';
+        return {
+          id: String(p.id || '').trim() || generateId(),
+          name: String(p.name || '').trim() || (parsed ? parsed.repo : '未命名项目'),
+          repo: String(p.repo || (parsed ? parsed.fullName : '')).trim(),
+          url: safeUrl,
+          homepage: safeHomepage,
+          category: String(p.category || '').trim() || UNCATEGORIZED,
+          summary: String(p.summary || '').trim(),
+          tags: Array.isArray(p.tags) ? p.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+          language: String(p.language || '').trim(),
+          stars: Math.max(0, Number(p.stars) || 0),
+          status,
+          license: normalizeLicense(p.license),
+          pushedAt: String(p.pushedAt || '').trim(),
+          archived: Boolean(p.archived),
+          pinned: Boolean(p.pinned),
+          addedAt: p.addedAt || new Date().toISOString(),
+        };
+      })
     : [];
 
   const categorySet = new Set(Array.isArray(raw?.categories) ? raw.categories.filter(Boolean) : []);
@@ -219,6 +345,8 @@ function normalizeDataset(raw) {
   }
 
   return {
+    version: 2,
+    updatedAt: String(raw?.updatedAt || ''),
     categories: [...categorySet],
     projects,
   };
@@ -226,15 +354,44 @@ function normalizeDataset(raw) {
 
 function buildExportPayload() {
   return {
-    version: 1,
+    version: 2,
     updatedAt: new Date().toISOString(),
     categories: state.categories,
     projects: state.projects,
   };
 }
 
-function saveToLocalStorage() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(buildExportPayload()));
+function updateStorageHint() {
+  if (state.hasLocalChanges) {
+    el.storageHint.textContent = '含浏览器本地修改，可通过右上角「备份」导出至 data/projects.json';
+    el.storageHint.classList.add('dirty');
+  } else {
+    el.storageHint.textContent = '当前与仓库 data/projects.json 同步';
+    el.storageHint.classList.remove('dirty');
+  }
+}
+
+function saveLocalChanges() {
+  state.hasLocalChanges = true;
+  const payload = {
+    ...buildExportPayload(),
+    dirty: true,
+    baseUpdatedAt: state.baseUpdatedAt,
+  };
+  const ok = storageSet(STORAGE_KEY, JSON.stringify(payload));
+  if (!ok) {
+    showToast('浏览器本地存储不可用或已满，请及时导出 JSON 备份');
+  }
+  updateStorageHint();
+}
+
+function clearLocalChanges(repoUpdatedAt = '') {
+  state.hasLocalChanges = false;
+  state.baseUpdatedAt = repoUpdatedAt;
+  state.pendingRemoteSeed = null;
+  el.syncBanner.hidden = true;
+  storageRemove(STORAGE_KEY);
+  updateStorageHint();
 }
 
 async function fetchRepoSeed() {
@@ -243,32 +400,89 @@ async function fetchRepoSeed() {
   return res.json();
 }
 
+function mergeDatasets(targetProjects, sourceProjects, targetCats, sourceCats) {
+  const existingKeys = new Set(targetProjects.map(getDedupKey));
+  let added = 0;
+  for (const p of sourceProjects) {
+    const key = getDedupKey(p);
+    if (!existingKeys.has(key)) {
+      targetProjects.push(p);
+      existingKeys.add(key);
+      added++;
+    }
+  }
+  const mergedCats = [...new Set([...targetCats, ...sourceCats])].filter(
+    (c) => c && c !== UNCATEGORIZED
+  );
+  return { added, categories: mergedCats };
+}
+
+function isRemoteNewer(remoteUpdatedAt, baseUpdatedAt) {
+  if (!remoteUpdatedAt) return false;
+  if (!baseUpdatedAt) return true;
+  const remoteTime = new Date(remoteUpdatedAt).getTime();
+  const baseTime = new Date(baseUpdatedAt).getTime();
+  if (Number.isNaN(remoteTime) || Number.isNaN(baseTime)) {
+    return remoteUpdatedAt !== baseUpdatedAt;
+  }
+  return remoteTime > baseTime;
+}
+
 async function loadInitialData() {
-  const saved = localStorage.getItem(STORAGE_KEY);
+  let localPayload = null;
+  const saved = storageGet(STORAGE_KEY);
   if (saved) {
     try {
-      const parsed = normalizeDataset(JSON.parse(saved));
-      state.categories = parsed.categories;
-      state.projects = parsed.projects;
-      renderAll();
-      return;
+      const parsedRaw = JSON.parse(saved);
+      // Treat legacy v1 entries (without explicit dirty flag) as local edits so user data is never silently lost
+      if (parsedRaw && Array.isArray(parsedRaw.projects)) {
+        const normalized = normalizeDataset(parsedRaw);
+        localPayload = {
+          ...normalized,
+          dirty: parsedRaw.dirty !== undefined ? Boolean(parsedRaw.dirty) : true,
+          baseUpdatedAt: String(parsedRaw.baseUpdatedAt || parsedRaw.updatedAt || ''),
+        };
+      }
     } catch {
-      // Fallback to repo seed if localStorage is corrupted
+      storageRemove(STORAGE_KEY);
     }
   }
 
+  let remoteSeed = null;
   try {
-    const seed = await fetchRepoSeed();
-    const parsed = normalizeDataset(seed);
-    state.categories = parsed.categories;
-    state.projects = parsed.projects;
-    saveToLocalStorage();
+    remoteSeed = normalizeDataset(await fetchRepoSeed());
   } catch (err) {
     console.warn('Could not load data/projects.json:', err);
-    state.categories = ['开发工具', 'AI 与自动化', '效率与自托管', '前端与设计'];
-    state.projects = [];
   }
 
+  if (localPayload && localPayload.dirty) {
+    state.categories = localPayload.categories;
+    state.projects = localPayload.projects;
+    state.hasLocalChanges = true;
+    state.baseUpdatedAt = localPayload.baseUpdatedAt;
+
+    if (remoteSeed && isRemoteNewer(remoteSeed.updatedAt, localPayload.baseUpdatedAt)) {
+      state.pendingRemoteSeed = remoteSeed;
+      const dateStr = remoteSeed.updatedAt ? remoteSeed.updatedAt.slice(0, 10) : '最新';
+      el.syncBannerDesc.textContent = `远端 data/projects.json（${dateStr}，共 ${remoteSeed.projects.length} 项）有更新，而当前浏览器有未导出的本地修改。`;
+      el.syncBanner.hidden = false;
+    }
+  } else if (remoteSeed) {
+    // Read-only visit: always show latest repo seed without pinning it in localStorage
+    state.categories = remoteSeed.categories;
+    state.projects = remoteSeed.projects;
+    state.hasLocalChanges = false;
+    state.baseUpdatedAt = remoteSeed.updatedAt;
+    if (localPayload && !localPayload.dirty) {
+      storageRemove(STORAGE_KEY);
+    }
+  } else {
+    state.categories = ['开发工具', 'AI 与自动化', '效率与自托管', '前端与设计'];
+    state.projects = [];
+    state.hasLocalChanges = false;
+  }
+
+  updateStorageHint();
   renderAll();
 }
 
@@ -283,11 +497,27 @@ function getFilteredProjects() {
     if (state.activeCategory !== 'ALL' && p.category !== state.activeCategory) {
       return false;
     }
+    if (state.activeStatus !== 'ALL' && p.status !== state.activeStatus) {
+      return false;
+    }
+    if (state.activeLanguage !== 'ALL' && p.language !== state.activeLanguage) {
+      return false;
+    }
     if (state.activeTag && !p.tags.includes(state.activeTag)) {
       return false;
     }
     if (q) {
-      const haystack = [p.name, p.repo, p.summary, p.category, p.language, ...p.tags]
+      const statusLabel = STATUS_LABELS[p.status] || '';
+      const haystack = [
+        p.name,
+        p.repo,
+        p.summary,
+        p.category,
+        p.language,
+        p.license,
+        statusLabel,
+        ...p.tags,
+      ]
         .join(' ')
         .toLowerCase();
       if (!haystack.includes(q)) return false;
@@ -302,6 +532,11 @@ function getFilteredProjects() {
     }
     if (state.sortBy === 'stars') {
       return (b.stars || 0) - (a.stars || 0);
+    }
+    if (state.sortBy === 'pushed') {
+      const ta = a.pushedAt ? new Date(a.pushedAt).getTime() : 0;
+      const tb = b.pushedAt ? new Date(b.pushedAt).getTime() : 0;
+      return tb - ta;
     }
     if (state.sortBy === 'name') {
       return a.name.localeCompare(b.name, 'zh-CN');
@@ -345,16 +580,81 @@ function renderCategories() {
   el.categoryTabs.innerHTML = tabsHtml;
 }
 
+function renderLanguageFilter() {
+  const counts = new Map();
+  for (const p of state.projects) {
+    if (p.language) {
+      counts.set(p.language, (counts.get(p.language) || 0) + 1);
+    }
+  }
+
+  if (state.activeLanguage !== 'ALL' && !counts.has(state.activeLanguage)) {
+    state.activeLanguage = 'ALL';
+  }
+
+  const langs = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  el.languageSelect.innerHTML = [
+    `<option value="ALL">全部语言</option>`,
+    ...langs.map(
+      ([lang, count]) =>
+        `<option value="${escapeHtml(lang)}" ${state.activeLanguage === lang ? 'selected' : ''}>${escapeHtml(lang)} (${count})</option>`
+    ),
+  ].join('');
+}
+
+function renderTagBar() {
+  const tagCounts = new Map();
+  for (const p of state.projects) {
+    for (const tag of p.tags) {
+      tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+    }
+  }
+
+  if (state.activeTag && !tagCounts.has(state.activeTag)) {
+    state.activeTag = null;
+  }
+
+  el.btnToggleTags.setAttribute('aria-expanded', String(state.tagBarOpen));
+  el.tagBar.hidden = !state.tagBarOpen;
+  if (!state.tagBarOpen) return;
+
+  const sorted = [...tagCounts.entries()].sort(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
+  );
+
+  if (sorted.length === 0) {
+    el.tagBar.innerHTML = `<span class="field-hint">暂无标签</span>`;
+    return;
+  }
+
+  el.tagBar.innerHTML = sorted
+    .map(
+      ([tag, count]) =>
+        `<button type="button" class="tag-bar-chip ${state.activeTag === tag ? 'active' : ''}" data-tag="${escapeHtml(tag)}">#${escapeHtml(tag)} <span class="tag-bar-count">${count}</span></button>`
+    )
+    .join('');
+}
+
 function renderActiveFilters() {
   const chips = [];
+  if (state.activeStatus !== 'ALL') {
+    chips.push(
+      `<span class="active-chip">状态: ${escapeHtml(STATUS_LABELS[state.activeStatus] || state.activeStatus)} <button type="button" data-clear="status" aria-label="清除状态筛选">×</button></span>`
+    );
+  }
+  if (state.activeLanguage !== 'ALL') {
+    chips.push(
+      `<span class="active-chip">语言: ${escapeHtml(state.activeLanguage)} <button type="button" data-clear="language" aria-label="清除语言筛选">×</button></span>`
+    );
+  }
   if (state.activeTag) {
     chips.push(
-      `<span class="active-chip">标签: #${escapeHtml(state.activeTag)} <button type="button" id="btn-clear-tag" aria-label="清除标签筛选">×</button></span>`
+      `<span class="active-chip">标签: #${escapeHtml(state.activeTag)} <button type="button" data-clear="tag" aria-label="清除标签筛选">×</button></span>`
     );
   }
   if (state.searchQuery.trim()) {
     chips.push(
-      `<span class="active-chip">搜索: "${escapeHtml(state.searchQuery.trim())}" <button type="button" id="btn-clear-search" aria-label="清除搜索">×</button></span>`
+      `<span class="active-chip">搜索: "${escapeHtml(state.searchQuery.trim())}" <button type="button" data-clear="search" aria-label="清除搜索">×</button></span>`
     );
   }
 
@@ -364,15 +664,6 @@ function renderActiveFilters() {
   } else {
     el.activeFilters.hidden = false;
     el.activeFilters.innerHTML = chips.join('');
-    document.getElementById('btn-clear-tag')?.addEventListener('click', () => {
-      state.activeTag = null;
-      renderAll();
-    });
-    document.getElementById('btn-clear-search')?.addEventListener('click', () => {
-      state.searchQuery = '';
-      el.searchInput.value = '';
-      renderAll();
-    });
   }
 }
 
@@ -410,8 +701,10 @@ function renderProjects() {
 
   el.projectsContainer.innerHTML = list
     .map((p) => {
-      const safeUrl = escapeHtml(p.url || '#');
-      const safeHomepage = p.homepage ? escapeHtml(p.homepage) : '';
+      const safeUrl = escapeHtml(sanitizeUrl(p.url) || '#');
+      const safeHomepage = sanitizeUrl(p.homepage);
+      const safeHomepageEscaped = safeHomepage ? escapeHtml(safeHomepage) : '';
+
       const langHtml = p.language
         ? `<span class="lang-meta"><span class="lang-dot" style="background:${getLangColor(p.language)}"></span>${escapeHtml(p.language)}</span>`
         : '';
@@ -424,6 +717,25 @@ function renderProjects() {
               ${formatStars(p.stars)}
             </span>`
           : '';
+
+      const statusHtml =
+        p.status && STATUS_LABELS[p.status]
+          ? `<span class="status-badge status-${escapeHtml(p.status)}">${escapeHtml(STATUS_LABELS[p.status])}</span>`
+          : '';
+
+      const healthParts = [];
+      if (p.pushedAt) {
+        const rel = formatRelativeDate(p.pushedAt);
+        if (rel) {
+          healthParts.push(`<span title="最近推送时间: ${escapeHtml(p.pushedAt.slice(0, 10))}">更新于 ${escapeHtml(rel)}</span>`);
+        }
+      }
+      if (p.license) {
+        healthParts.push(`<span title="开源协议">${escapeHtml(p.license)}</span>`);
+      }
+      const healthHtml =
+        healthParts.length > 0 ? `<div class="card-health">${healthParts.join('<span>/</span>')}</div>` : '';
+
       const tagsHtml =
         p.tags.length > 0
           ? `<div class="card-tags">
@@ -436,15 +748,13 @@ function renderProjects() {
             </div>`
           : '';
 
-      return `<article class="project-card" data-id="${escapeHtml(p.id)}">
+      return `<article class="project-card ${p.archived ? 'is-archived' : ''}" data-id="${escapeHtml(p.id)}">
         <div class="card-header">
           <div class="card-title-group">
             <div class="card-title-row">
-              ${
-                p.pinned
-                  ? `<span class="pin-plate" title="已置顶">置顶</span>`
-                  : ''
-              }
+              ${p.pinned ? `<span class="pin-plate" title="已置顶">置顶</span>` : ''}
+              ${p.archived ? `<span class="archived-badge" title="GitHub 仓库已归档">已归档</span>` : ''}
+              ${statusHtml}
               <h2 class="card-title">
                 <a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.name)}</a>
               </h2>
@@ -480,6 +790,7 @@ function renderProjects() {
 
         <p class="card-summary">${escapeHtml(p.summary || '暂无简介')}</p>
 
+        ${healthHtml}
         ${tagsHtml}
 
         <div class="card-footer">
@@ -490,8 +801,8 @@ function renderProjects() {
           </div>
           <div class="card-links">
             ${
-              safeHomepage
-                ? `<a class="card-ext-link" href="${safeHomepage}" target="_blank" rel="noopener noreferrer">官网</a>`
+              safeHomepageEscaped
+                ? `<a class="card-ext-link" href="${safeHomepageEscaped}" target="_blank" rel="noopener noreferrer">官网</a>`
                 : ''
             }
             <a class="card-ext-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -502,25 +813,64 @@ function renderProjects() {
     .join('');
 }
 
+function renderFilteredView() {
+  renderActiveFilters();
+  renderProjects();
+}
+
 function renderAll() {
   renderCategories();
+  renderLanguageFilter();
+  renderTagBar();
   renderActiveFilters();
   renderProjects();
 }
 
 /* ==========================================================================
-   Modal Helpers & Project CRUD
+   Modal Focus Management & Project CRUD
    ========================================================================== */
 
+function getOpenModal() {
+  return [el.projectModal, el.categoryModal, el.dataModal].find((m) => !m.hidden) || null;
+}
+
 function openModal(modalEl) {
+  state.lastFocusedElement = document.activeElement;
   modalEl.hidden = false;
   document.body.style.overflow = 'hidden';
 }
 
 function closeModal(modalEl) {
   modalEl.hidden = true;
-  if (el.projectModal.hidden && el.categoryModal.hidden && el.dataModal.hidden) {
+  if (!getOpenModal()) {
     document.body.style.overflow = '';
+    if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
+      state.lastFocusedElement.focus();
+      state.lastFocusedElement = null;
+    }
+  }
+}
+
+function trapModalFocus(event) {
+  const modal = getOpenModal();
+  if (!modal || event.key !== 'Tab') return;
+
+  const focusables = [
+    ...modal.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    ),
+  ].filter((node) => node.offsetParent !== null);
+
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
   }
 }
 
@@ -537,12 +887,42 @@ function populateCategorySelect(selectedValue = '') {
     .join('');
 }
 
+function findDuplicateProject(rawUrl, excludeId = '') {
+  const parsed = parseGithubInput(rawUrl);
+  const candidateUrl = sanitizeUrl(parsed ? parsed.url : rawUrl);
+  const candidateKey = parsed
+    ? `repo:${parsed.fullName.toLowerCase()}`
+    : candidateUrl
+      ? `url:${candidateUrl.toLowerCase().replace(/\/+$/, '')}`
+      : '';
+  if (!candidateKey) return null;
+
+  return (
+    state.projects.find((p) => p.id !== excludeId && getDedupKey(p) === candidateKey) || null
+  );
+}
+
+function updateDuplicateNotice() {
+  const dup = findDuplicateProject(el.fieldUrl.value, el.fieldId.value);
+  if (dup) {
+    state.duplicateProjectId = dup.id;
+    el.duplicateNoticeText.textContent = `仓库「${dup.name}」已在收藏夹（${dup.category}）中。`;
+    el.duplicateNotice.hidden = false;
+  } else {
+    state.duplicateProjectId = null;
+    el.duplicateNotice.hidden = true;
+  }
+}
+
 function openAddProjectModal() {
   el.projectModalTitle.textContent = '添加开源项目';
   el.projectForm.reset();
   el.fieldId.value = '';
-  el.fetchStatus.textContent = '粘贴链接后点击「自动获取」，可自动填充名称、语言、Star 数与标签。';
+  el.fieldStatus.value = 'todo';
+  el.fetchStatus.textContent = '粘贴链接后点击「自动获取」，可填充名称、语言、Star、协议、更新时间与标签。';
   el.fetchStatus.className = 'field-hint';
+  el.duplicateNotice.hidden = true;
+  state.duplicateProjectId = null;
 
   const defaultCat =
     state.activeCategory !== 'ALL' ? state.activeCategory : state.categories[0] || UNCATEGORIZED;
@@ -561,16 +941,40 @@ function openEditProjectModal(id) {
   el.fieldName.value = project.name || '';
   el.fieldSummary.value = project.summary || '';
   el.fieldTags.value = (project.tags || []).join(', ');
+  el.fieldStatus.value = project.status || '';
   el.fieldLanguage.value = project.language || '';
   el.fieldStars.value = project.stars || '';
+  el.fieldLicense.value = project.license || '';
   el.fieldHomepage.value = project.homepage || '';
+  el.fieldPushedAt.value = toDateInputValue(project.pushedAt);
   el.fieldPinned.checked = Boolean(project.pinned);
-  el.fetchStatus.textContent = '修改仓库地址后可再次点击「自动获取」更新 Star 数与信息。';
+  el.fieldArchived.checked = Boolean(project.archived);
+  el.fetchStatus.textContent = '修改仓库地址后可再次点击「自动获取」更新元数据。';
   el.fetchStatus.className = 'field-hint';
+  el.duplicateNotice.hidden = true;
+  state.duplicateProjectId = null;
 
   populateCategorySelect(project.category || UNCATEGORIZED);
   openModal(el.projectModal);
   el.fieldName.focus();
+}
+
+async function fetchGithubRepoJson(owner, repo) {
+  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+    headers: { Accept: 'application/vnd.github+json' },
+  });
+  if (res.status === 404) {
+    throw new Error('未找到该公开仓库，请检查仓库名或是否为私有仓库。');
+  }
+  if (res.status === 403) {
+    const err = new Error('GitHub API 匿名请求频率已达上限（60 次/小时），请稍后再试。');
+    err.rateLimited = true;
+    throw err;
+  }
+  if (!res.ok) {
+    throw new Error(`请求失败 (HTTP ${res.status})`);
+  }
+  return res.json();
 }
 
 async function handleFetchGithubInfo() {
@@ -583,26 +987,12 @@ async function handleFetchGithubInfo() {
   }
 
   el.btnFetchGithub.disabled = true;
-  el.btnFetchGithub.textContent = '获取中...';
-  el.fetchStatus.textContent = `正在从 GitHub 获取 ${parsed.fullName} 的信息...`;
+  el.btnFetchGithub.textContent = '获取中…';
+  el.fetchStatus.textContent = `正在从 GitHub 获取 ${parsed.fullName} 的信息…`;
   el.fetchStatus.className = 'field-hint';
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, {
-      headers: { Accept: 'application/vnd.github+json' },
-    });
-
-    if (res.status === 404) {
-      throw new Error('未找到该公开仓库，请检查仓库名或是否为私有仓库。');
-    }
-    if (res.status === 403) {
-      throw new Error('GitHub API 匿名请求频率已达上限，请稍后再试或手动填写。');
-    }
-    if (!res.ok) {
-      throw new Error(`请求失败 (HTTP ${res.status})`);
-    }
-
-    const data = await res.json();
+    const data = await fetchGithubRepoJson(parsed.owner, parsed.repo);
     el.fieldUrl.value = data.html_url || parsed.url;
     if (!el.fieldName.value.trim()) {
       el.fieldName.value = data.name || parsed.repo;
@@ -616,14 +1006,23 @@ async function handleFetchGithubInfo() {
     if (typeof data.stargazers_count === 'number') {
       el.fieldStars.value = data.stargazers_count;
     }
+    if (data.license?.spdx_id && data.license.spdx_id !== 'NOASSERTION') {
+      el.fieldLicense.value = data.license.spdx_id;
+    }
+    if (data.pushed_at) {
+      el.fieldPushedAt.value = toDateInputValue(data.pushed_at);
+    }
+    el.fieldArchived.checked = Boolean(data.archived);
     if (data.homepage && !el.fieldHomepage.value.trim()) {
-      el.fieldHomepage.value = data.homepage;
+      el.fieldHomepage.value = sanitizeUrl(data.homepage);
     }
     if (Array.isArray(data.topics) && data.topics.length > 0 && !el.fieldTags.value.trim()) {
       el.fieldTags.value = data.topics.slice(0, 5).join(', ');
     }
 
-    el.fetchStatus.textContent = `已获取 ${data.full_name}（★ ${formatStars(data.stargazers_count)}）`;
+    updateDuplicateNotice();
+    const extra = data.archived ? '，仓库已归档' : '';
+    el.fetchStatus.textContent = `已获取 ${data.full_name}（Star ${formatStars(data.stargazers_count)}${extra}）`;
     el.fetchStatus.className = 'field-hint status-ok';
   } catch (err) {
     el.fetchStatus.textContent = err.message || '获取失败，请手动填写项目信息。';
@@ -648,21 +1047,49 @@ function handleSaveProject(event) {
   }
 
   const parsed = parseGithubInput(rawUrl);
-  const url = parsed ? parsed.url : rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`;
-  const repo = parsed ? parsed.fullName : '';
+  const normalizedUrl = parsed
+    ? parsed.url
+    : sanitizeUrl(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+
+  if (!normalizedUrl) {
+    showToast('请输入有效的 http/https 链接或 GitHub owner/repo');
+    el.fieldUrl.focus();
+    return;
+  }
 
   const editingId = el.fieldId.value;
+  const dup = findDuplicateProject(normalizedUrl, editingId);
+  if (dup) {
+    updateDuplicateNotice();
+    showToast(`仓库「${dup.name}」已存在，请直接编辑已有项`);
+    return;
+  }
+
+  const rawHomepage = el.fieldHomepage.value.trim();
+  const safeHomepage = rawHomepage ? sanitizeUrl(rawHomepage) : '';
+  if (rawHomepage && !safeHomepage) {
+    showToast('官网链接仅支持 http:// 或 https:// 协议');
+    el.fieldHomepage.focus();
+    return;
+  }
+
+  const pushedDate = el.fieldPushedAt.value ? `${el.fieldPushedAt.value}T00:00:00.000Z` : '';
+
   const payload = {
     id: editingId || generateId(),
     name,
-    repo,
-    url,
-    homepage: el.fieldHomepage.value.trim(),
+    repo: parsed ? parsed.fullName : '',
+    url: normalizedUrl,
+    homepage: safeHomepage,
     category,
     summary,
     tags: parseTags(el.fieldTags.value),
     language: el.fieldLanguage.value.trim(),
     stars: Math.max(0, Number(el.fieldStars.value) || 0),
+    status: VALID_STATUSES.has(el.fieldStatus.value) ? el.fieldStatus.value : '',
+    license: normalizeLicense(el.fieldLicense.value),
+    pushedAt: pushedDate,
+    archived: el.fieldArchived.checked,
     pinned: el.fieldPinned.checked,
     addedAt: new Date().toISOString(),
   };
@@ -683,7 +1110,7 @@ function handleSaveProject(event) {
     state.categories.push(category);
   }
 
-  saveToLocalStorage();
+  saveLocalChanges();
   renderAll();
   closeModal(el.projectModal);
 }
@@ -692,7 +1119,7 @@ function handleTogglePin(id) {
   const project = state.projects.find((p) => p.id === id);
   if (!project) return;
   project.pinned = !project.pinned;
-  saveToLocalStorage();
+  saveLocalChanges();
   renderAll();
   showToast(project.pinned ? `已置顶「${project.name}」` : `已取消置顶「${project.name}」`);
 }
@@ -702,14 +1129,14 @@ function handleDeleteProject(id) {
   if (idx === -1) return;
 
   const [removed] = state.projects.splice(idx, 1);
-  saveToLocalStorage();
+  saveLocalChanges();
   renderAll();
 
   showToast(`已删除「${removed.name}」`, {
     duration: 4800,
     undoAction: () => {
       state.projects.splice(idx, 0, removed);
-      saveToLocalStorage();
+      saveLocalChanges();
       renderAll();
       showToast(`已恢复「${removed.name}」`);
     },
@@ -717,7 +1144,7 @@ function handleDeleteProject(id) {
 }
 
 /* ==========================================================================
-   Category Management
+   Category Management (Add, Rename, Delete)
    ========================================================================== */
 
 function renderCategoryManageList() {
@@ -734,20 +1161,39 @@ function renderCategoryManageList() {
   el.categoryManageList.innerHTML = state.categories
     .map((cat) => {
       const count = counts.get(cat) || 0;
+      if (state.renamingCategory === cat) {
+        return `<li class="category-manage-item">
+          <form class="cat-rename-form" data-rename-form="${escapeHtml(cat)}">
+            <input type="text" class="cat-rename-input" value="${escapeHtml(cat)}" maxlength="24" required aria-label="新分类名称" />
+            <button type="submit" class="btn btn-primary cat-del-btn">保存</button>
+            <button type="button" class="btn btn-ghost cat-del-btn" data-cancel-rename="1">取消</button>
+          </form>
+        </li>`;
+      }
       return `<li class="category-manage-item">
         <span class="category-manage-name">
           ${escapeHtml(cat)}
           <span class="category-manage-count">${count}</span>
         </span>
-        <button type="button" class="btn btn-danger-ghost cat-del-btn" data-delete-category="${escapeHtml(cat)}">
-          删除
-        </button>
+        <span class="cat-item-actions">
+          <button type="button" class="btn btn-ghost cat-del-btn" data-rename-category="${escapeHtml(cat)}">重命名</button>
+          <button type="button" class="btn btn-danger-ghost cat-del-btn" data-delete-category="${escapeHtml(cat)}">删除</button>
+        </span>
       </li>`;
     })
     .join('');
+
+  if (state.renamingCategory) {
+    const input = el.categoryManageList.querySelector('.cat-rename-input');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
 }
 
 function openCategoryModal() {
+  state.renamingCategory = null;
   renderCategoryManageList();
   openModal(el.categoryModal);
   el.newCategoryInput.focus();
@@ -763,10 +1209,38 @@ function handleAddCategory(event) {
   }
   state.categories.push(name);
   el.newCategoryInput.value = '';
-  saveToLocalStorage();
+  saveLocalChanges();
   renderCategoryManageList();
   renderAll();
   showToast(`已新增分类「${name}」`);
+}
+
+function handleRenameCategory(oldName, newName) {
+  const target = newName.trim();
+  if (!target || target === oldName) {
+    state.renamingCategory = null;
+    renderCategoryManageList();
+    return;
+  }
+  if (target === UNCATEGORIZED || state.categories.includes(target)) {
+    showToast('目标分类名已存在');
+    return;
+  }
+
+  state.categories = state.categories.map((c) => (c === oldName ? target : c));
+  for (const p of state.projects) {
+    if (p.category === oldName) {
+      p.category = target;
+    }
+  }
+  if (state.activeCategory === oldName) {
+    state.activeCategory = target;
+  }
+  state.renamingCategory = null;
+  saveLocalChanges();
+  renderCategoryManageList();
+  renderAll();
+  showToast(`已将「${oldName}」重命名为「${target}」`);
 }
 
 function handleDeleteCategory(catName) {
@@ -779,10 +1253,138 @@ function handleDeleteCategory(catName) {
   if (state.activeCategory === catName) {
     state.activeCategory = 'ALL';
   }
-  saveToLocalStorage();
+  state.renamingCategory = null;
+  saveLocalChanges();
   renderCategoryManageList();
   renderAll();
   showToast(`已删除分类「${catName}」`);
+}
+
+/* ==========================================================================
+   Batch GitHub Operations (Star Import & Metadata Refresh)
+   ========================================================================== */
+
+async function handleImportPublicStars(event) {
+  event.preventDefault();
+  const username = el.inputStarUsername.value.trim().replace(/^@/, '');
+  if (!username) return;
+
+  el.btnImportStars.disabled = true;
+  el.btnImportStars.textContent = '导入中…';
+  el.starImportStatus.hidden = false;
+  el.starImportStatus.className = 'field-hint';
+  el.starImportStatus.textContent = `正在读取 ${username} 的公开 Star 列表…`;
+
+  try {
+    const imported = [];
+    for (let page = 1; page <= 3; page++) {
+      const res = await fetch(
+        `https://api.github.com/users/${encodeURIComponent(username)}/starred?per_page=100&page=${page}`,
+        { headers: { Accept: 'application/vnd.github+json' } }
+      );
+      if (res.status === 404) {
+        throw new Error(`未找到 GitHub 用户「${username}」。`);
+      }
+      if (res.status === 403) {
+        throw new Error('GitHub API 匿名请求频率已达上限，请稍后再试。');
+      }
+      if (!res.ok) {
+        throw new Error(`请求失败 (HTTP ${res.status})`);
+      }
+      const batch = await res.json();
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      for (const r of batch) {
+        imported.push({
+          id: generateId(),
+          name: r.name || r.full_name,
+          repo: r.full_name,
+          url: sanitizeUrl(r.html_url),
+          homepage: sanitizeUrl(r.homepage),
+          category: UNCATEGORIZED,
+          summary: String(r.description || '').trim() || '从 GitHub Star 导入，待补充简介。',
+          tags: Array.isArray(r.topics) ? r.topics.slice(0, 5) : [],
+          language: r.language || '',
+          stars: Number(r.stargazers_count) || 0,
+          status: 'todo',
+          license: normalizeLicense(r.license?.spdx_id),
+          pushedAt: r.pushed_at || '',
+          archived: Boolean(r.archived),
+          pinned: false,
+          addedAt: new Date().toISOString(),
+        });
+      }
+      if (batch.length < 100) break;
+    }
+
+    const { added } = mergeDatasets(state.projects, imported, state.categories, []);
+    if (added > 0) {
+      saveLocalChanges();
+      renderAll();
+    }
+    el.starImportStatus.className = 'field-hint status-ok';
+    el.starImportStatus.textContent = `扫描 ${imported.length} 个 Star 仓库，新增 ${added} 项（已自动去重）。`;
+    showToast(`Star 导入完成：新增 ${added} 个项目`);
+  } catch (err) {
+    el.starImportStatus.className = 'field-hint status-err';
+    el.starImportStatus.textContent = err.message || '导入失败，请稍后重试。';
+  } finally {
+    el.btnImportStars.disabled = false;
+    el.btnImportStars.textContent = '导入 Star';
+  }
+}
+
+async function handleRefreshAllMetadata() {
+  const targets = state.projects.filter((p) => Boolean(parseGithubInput(p.repo || p.url)));
+  if (targets.length === 0) {
+    showToast('当前没有可刷新的 GitHub 仓库');
+    return;
+  }
+
+  el.btnRefreshMeta.disabled = true;
+  el.refreshMetaStatus.hidden = false;
+  el.refreshMetaStatus.className = 'field-hint';
+
+  let updated = 0;
+  let failed = 0;
+  let stoppedByLimit = false;
+
+  for (let i = 0; i < targets.length; i++) {
+    const project = targets[i];
+    const parsed = parseGithubInput(project.repo || project.url);
+    el.refreshMetaStatus.textContent = `正在刷新 (${i + 1}/${targets.length}): ${parsed.fullName}…`;
+    try {
+      const data = await fetchGithubRepoJson(parsed.owner, parsed.repo);
+      if (typeof data.stargazers_count === 'number') project.stars = data.stargazers_count;
+      if (data.language) project.language = data.language;
+      if (data.pushed_at) project.pushedAt = data.pushed_at;
+      if (data.license?.spdx_id) project.license = normalizeLicense(data.license.spdx_id);
+      project.archived = Boolean(data.archived);
+      if (!project.homepage && data.homepage) {
+        project.homepage = sanitizeUrl(data.homepage);
+      }
+      updated++;
+    } catch (err) {
+      if (err.rateLimited) {
+        stoppedByLimit = true;
+        break;
+      }
+      failed++;
+    }
+  }
+
+  if (updated > 0) {
+    saveLocalChanges();
+    renderAll();
+  }
+
+  el.btnRefreshMeta.disabled = false;
+  if (stoppedByLimit) {
+    el.refreshMetaStatus.className = 'field-hint status-err';
+    el.refreshMetaStatus.textContent = `已刷新 ${updated} 项后触发 GitHub 匿名限流（60 次/小时），其余请稍后再试。`;
+  } else {
+    el.refreshMetaStatus.className = 'field-hint status-ok';
+    el.refreshMetaStatus.textContent = `刷新完成：成功 ${updated} 项${failed > 0 ? `，失败 ${failed} 项` : ''}。`;
+  }
 }
 
 /* ==========================================================================
@@ -824,22 +1426,16 @@ function handleImportFile(file, mode) {
         state.projects = parsed.projects;
         showToast(`已覆盖导入 ${parsed.projects.length} 个项目`);
       } else {
-        const existingRepos = new Set(
-          state.projects.map((p) => (p.repo || p.url || p.name).toLowerCase())
+        const { added, categories } = mergeDatasets(
+          state.projects,
+          parsed.projects,
+          state.categories,
+          parsed.categories
         );
-        let added = 0;
-        for (const p of parsed.projects) {
-          const key = (p.repo || p.url || p.name).toLowerCase();
-          if (!existingRepos.has(key)) {
-            state.projects.push(p);
-            existingRepos.add(key);
-            added++;
-          }
-        }
-        state.categories = [...new Set([...state.categories, ...parsed.categories])];
+        state.categories = categories;
         showToast(`合并完成：新增 ${added} 个项目`);
       }
-      saveToLocalStorage();
+      saveLocalChanges();
       renderAll();
       closeModal(el.dataModal);
     } catch {
@@ -851,15 +1447,17 @@ function handleImportFile(file, mode) {
 
 async function handleResetDefault() {
   try {
-    const seed = await fetchRepoSeed();
-    const parsed = normalizeDataset(seed);
-    state.categories = parsed.categories;
-    state.projects = parsed.projects;
+    const seed = normalizeDataset(await fetchRepoSeed());
+    state.categories = seed.categories;
+    state.projects = seed.projects;
     state.activeCategory = 'ALL';
+    state.activeStatus = 'ALL';
+    state.activeLanguage = 'ALL';
     state.activeTag = null;
     state.searchQuery = '';
     el.searchInput.value = '';
-    saveToLocalStorage();
+    el.statusSelect.value = 'ALL';
+    clearLocalChanges(seed.updatedAt);
     renderAll();
     closeModal(el.dataModal);
     showToast('已恢复为仓库默认数据');
@@ -876,7 +1474,19 @@ function toggleTheme() {
   const current = document.documentElement.getAttribute('data-theme') || 'light';
   const next = current === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem(THEME_KEY, next);
+  storageSet(THEME_KEY, next);
+}
+
+function resetFilters() {
+  state.activeCategory = 'ALL';
+  state.activeStatus = 'ALL';
+  state.activeLanguage = 'ALL';
+  state.activeTag = null;
+  state.searchQuery = '';
+  el.searchInput.value = '';
+  el.statusSelect.value = 'ALL';
+  el.languageSelect.value = 'ALL';
+  renderAll();
 }
 
 function bindEvents() {
@@ -886,9 +1496,55 @@ function bindEvents() {
   el.btnManageCategories.addEventListener('click', openCategoryModal);
   el.btnDataMenu.addEventListener('click', () => openModal(el.dataModal));
 
-  el.searchInput.addEventListener('input', (e) => {
-    state.searchQuery = e.target.value;
+  // Remote sync banner actions
+  el.btnSyncMerge.addEventListener('click', () => {
+    if (!state.pendingRemoteSeed) return;
+    const { added, categories } = mergeDatasets(
+      state.projects,
+      state.pendingRemoteSeed.projects,
+      state.categories,
+      state.pendingRemoteSeed.categories
+    );
+    state.categories = categories;
+    state.baseUpdatedAt = state.pendingRemoteSeed.updatedAt;
+    state.pendingRemoteSeed = null;
+    el.syncBanner.hidden = true;
+    saveLocalChanges();
     renderAll();
+    showToast(`已合并远端更新：新增 ${added} 项`);
+  });
+
+  el.btnSyncReplace.addEventListener('click', () => {
+    if (!state.pendingRemoteSeed) return;
+    state.categories = state.pendingRemoteSeed.categories;
+    state.projects = state.pendingRemoteSeed.projects;
+    clearLocalChanges(state.pendingRemoteSeed.updatedAt);
+    renderAll();
+    showToast('已同步为仓库最新数据');
+  });
+
+  el.btnSyncDismiss.addEventListener('click', () => {
+    if (state.pendingRemoteSeed) {
+      state.baseUpdatedAt = state.pendingRemoteSeed.updatedAt;
+      state.pendingRemoteSeed = null;
+      saveLocalChanges();
+    }
+    el.syncBanner.hidden = true;
+  });
+
+  // Search input with Chinese IME composition guard & partial rendering
+  el.searchInput.addEventListener('compositionstart', () => {
+    state.isComposing = true;
+  });
+  el.searchInput.addEventListener('compositionend', (e) => {
+    state.isComposing = false;
+    state.searchQuery = e.target.value;
+    renderFilteredView();
+  });
+  el.searchInput.addEventListener('input', (e) => {
+    if (state.isComposing) return;
+    state.searchQuery = e.target.value;
+    renderFilteredView();
   });
 
   el.sortSelect.addEventListener('change', (e) => {
@@ -896,32 +1552,71 @@ function bindEvents() {
     renderProjects();
   });
 
+  el.statusSelect.addEventListener('change', (e) => {
+    state.activeStatus = e.target.value;
+    renderFilteredView();
+  });
+
+  el.languageSelect.addEventListener('change', (e) => {
+    state.activeLanguage = e.target.value;
+    renderFilteredView();
+  });
+
+  el.btnToggleTags.addEventListener('click', () => {
+    state.tagBarOpen = !state.tagBarOpen;
+    renderTagBar();
+  });
+
+  el.tagBar.addEventListener('click', (e) => {
+    const chip = e.target.closest('.tag-bar-chip');
+    if (!chip) return;
+    const tag = chip.dataset.tag;
+    state.activeTag = state.activeTag === tag ? null : tag;
+    renderTagBar();
+    renderFilteredView();
+  });
+
+  el.activeFilters.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-clear]');
+    if (!btn) return;
+    const type = btn.dataset.clear;
+    if (type === 'status') {
+      state.activeStatus = 'ALL';
+      el.statusSelect.value = 'ALL';
+    } else if (type === 'language') {
+      state.activeLanguage = 'ALL';
+      el.languageSelect.value = 'ALL';
+    } else if (type === 'tag') {
+      state.activeTag = null;
+      renderTagBar();
+    } else if (type === 'search') {
+      state.searchQuery = '';
+      el.searchInput.value = '';
+    }
+    renderFilteredView();
+  });
+
   el.btnViewGrid.addEventListener('click', () => {
     state.viewMode = 'grid';
-    localStorage.setItem(VIEW_KEY, 'grid');
+    storageSet(VIEW_KEY, 'grid');
     renderProjects();
   });
 
   el.btnViewList.addEventListener('click', () => {
     state.viewMode = 'list';
-    localStorage.setItem(VIEW_KEY, 'list');
+    storageSet(VIEW_KEY, 'list');
     renderProjects();
   });
 
-  el.btnEmptyReset.addEventListener('click', () => {
-    state.activeCategory = 'ALL';
-    state.activeTag = null;
-    state.searchQuery = '';
-    el.searchInput.value = '';
-    renderAll();
-  });
+  el.btnEmptyReset.addEventListener('click', resetFilters);
 
   // Category tab clicks
   el.categoryTabs.addEventListener('click', (e) => {
     const btn = e.target.closest('.cat-tab');
     if (!btn) return;
     state.activeCategory = btn.dataset.category;
-    renderAll();
+    renderCategories();
+    renderFilteredView();
   });
 
   // Project card actions & tag clicks (event delegation)
@@ -930,7 +1625,8 @@ function bindEvents() {
     if (tagBtn) {
       const tag = tagBtn.dataset.tag;
       state.activeTag = state.activeTag === tag ? null : tag;
-      renderAll();
+      renderTagBar();
+      renderFilteredView();
       return;
     }
 
@@ -942,25 +1638,53 @@ function bindEvents() {
     if (action === 'delete') handleDeleteProject(id);
   });
 
-  // Project form
+  // Project form & duplicate detection
   el.btnFetchGithub.addEventListener('click', handleFetchGithubInfo);
+  el.fieldUrl.addEventListener('input', updateDuplicateNotice);
   el.fieldUrl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       handleFetchGithubInfo();
     }
   });
+  el.btnEditExisting.addEventListener('click', () => {
+    if (state.duplicateProjectId) {
+      openEditProjectModal(state.duplicateProjectId);
+    }
+  });
   el.projectForm.addEventListener('submit', handleSaveProject);
 
-  // Category form & list
+  // Category form & list (add, rename, delete)
   el.addCategoryForm.addEventListener('submit', handleAddCategory);
   el.categoryManageList.addEventListener('click', (e) => {
+    const renameBtn = e.target.closest('[data-rename-category]');
+    if (renameBtn) {
+      state.renamingCategory = renameBtn.dataset.renameCategory;
+      renderCategoryManageList();
+      return;
+    }
+    const cancelBtn = e.target.closest('[data-cancel-rename]');
+    if (cancelBtn) {
+      state.renamingCategory = null;
+      renderCategoryManageList();
+      return;
+    }
     const delBtn = e.target.closest('[data-delete-category]');
-    if (!delBtn) return;
-    handleDeleteCategory(delBtn.dataset.deleteCategory);
+    if (delBtn) {
+      handleDeleteCategory(delBtn.dataset.deleteCategory);
+    }
+  });
+  el.categoryManageList.addEventListener('submit', (e) => {
+    const form = e.target.closest('[data-rename-form]');
+    if (!form) return;
+    e.preventDefault();
+    const input = form.querySelector('.cat-rename-input');
+    handleRenameCategory(form.dataset.renameForm, input ? input.value : '');
   });
 
-  // Data backup modal
+  // Data backup & GitHub batch tools
+  el.starImportForm.addEventListener('submit', handleImportPublicStars);
+  el.btnRefreshMeta.addEventListener('click', handleRefreshAllMetadata);
   el.btnExportJson.addEventListener('click', handleExportJson);
   el.btnCopyJson.addEventListener('click', handleCopyJson);
   el.inputImportMerge.addEventListener('change', (e) => {
@@ -987,18 +1711,22 @@ function bindEvents() {
     });
   });
 
-  // Keyboard shortcuts: '/' focuses search, 'Escape' closes modals
+  // Keyboard shortcuts & modal focus trap
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      [el.projectModal, el.categoryModal, el.dataModal].forEach((m) => {
-        if (!m.hidden) closeModal(m);
-      });
+      const open = getOpenModal();
+      if (open) closeModal(open);
+      return;
+    }
+
+    if (e.key === 'Tab' && getOpenModal()) {
+      trapModalFocus(e);
       return;
     }
 
     const activeTag = document.activeElement?.tagName;
     const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
-    if (e.key === '/' && !isTyping) {
+    if (e.key === '/' && !isTyping && !getOpenModal()) {
       e.preventDefault();
       el.searchInput.focus();
     }

@@ -1,11 +1,20 @@
 /**
  * ZaJi GitHub Open-Source Project Collector
- * Pure ES Module — Repo JSON seed + dirty-aware LocalStorage sync + GitHub API tools
+ * Pure ES Module — Per-account collections, automatic Star sync, optional private Gist sync
  */
 
 const STORAGE_KEY = 'zaji-oss-collection-v1';
 const THEME_KEY = 'zaji-theme';
 const VIEW_KEY = 'zaji-view-mode';
+const ACTIVE_USER_KEY = 'zaji-active-user';
+const SKIP_ONBOARD_KEY = 'zaji-onboarding-skipped';
+const USER_DATA_PREFIX = 'zaji-user-data:';
+const USER_TOKEN_PREFIX = 'zaji-user-token:';
+const GIST_FILENAME = 'zaji-collection.json';
+const GIST_DESCRIPTION = 'ZaJi Personal Open-Source Collection';
+const STAR_SYNC_COOLDOWN_MS = 60 * 1000;
+const GIST_PUSH_DEBOUNCE_MS = 1500;
+const DEFAULT_CATEGORIES = ['开发工具', 'AI 与自动化', '效率与自托管', '前端与设计', '网络与系统'];
 const UNCATEGORIZED = '未分类';
 
 const STATUS_LABELS = {
@@ -70,9 +79,18 @@ function storageRemove(key) {
   }
 }
 
+function getUserDataKey(username) {
+  return `${USER_DATA_PREFIX}${username.toLowerCase()}`;
+}
+
+function getUserTokenKey(username) {
+  return `${USER_TOKEN_PREFIX}${username.toLowerCase()}`;
+}
+
 const state = {
   categories: [],
   projects: [],
+  dismissedRepos: [],
   activeCategory: 'ALL',
   activeStatus: 'ALL',
   activeLanguage: 'ALL',
@@ -88,6 +106,21 @@ const state = {
   renamingCategory: null,
   duplicateProjectId: null,
   lastFocusedElement: null,
+  // Account & auto-sync state
+  account: {
+    username: '',
+    token: '',
+    autoSync: true,
+    gistId: '',
+    gistUrl: '',
+    lastStarSyncAt: '',
+    lastGistSyncAt: '',
+    updatedAt: '',
+    isSyncingStars: false,
+    isSyncingGist: false,
+  },
+  lastStarCheckTs: 0,
+  gistPushTimer: null,
 };
 
 // DOM References
@@ -97,6 +130,9 @@ const el = {
   btnSyncMerge: document.getElementById('btn-sync-merge'),
   btnSyncReplace: document.getElementById('btn-sync-replace'),
   btnSyncDismiss: document.getElementById('btn-sync-dismiss'),
+
+  btnAccount: document.getElementById('btn-account'),
+  accountBtnLabel: document.getElementById('account-btn-label'),
 
   searchInput: document.getElementById('search-input'),
   sortSelect: document.getElementById('sort-select'),
@@ -165,6 +201,28 @@ const el = {
   inputImportReplace: document.getElementById('input-import-replace'),
   btnResetDefault: document.getElementById('btn-reset-default'),
 
+  // Account Modal
+  accountModal: document.getElementById('account-modal'),
+  accountStatusCard: document.getElementById('account-status-card'),
+  accountCurrentName: document.getElementById('account-current-name'),
+  accountSyncMeta: document.getElementById('account-sync-meta'),
+  btnAccountLogout: document.getElementById('btn-account-logout'),
+  btnSyncStarsNow: document.getElementById('btn-sync-stars-now'),
+  btnGistPush: document.getElementById('btn-gist-push'),
+  btnGistPull: document.getElementById('btn-gist-pull'),
+  linkAccountGist: document.getElementById('link-account-gist'),
+  accountGistStatus: document.getElementById('account-gist-status'),
+  accountDismissedRow: document.getElementById('account-dismissed-row'),
+  accountDismissedCount: document.getElementById('account-dismissed-count'),
+  btnClearDismissed: document.getElementById('btn-clear-dismissed'),
+  accountForm: document.getElementById('account-form'),
+  inputAccountUsername: document.getElementById('input-account-username'),
+  inputAccountToken: document.getElementById('input-account-token'),
+  inputAccountAutosync: document.getElementById('input-account-autosync'),
+  accountFormStatus: document.getElementById('account-form-status'),
+  btnAccountSkip: document.getElementById('btn-account-skip'),
+  btnAccountSubmit: document.getElementById('btn-account-submit'),
+
   toastContainer: document.getElementById('toast-container'),
 };
 
@@ -205,7 +263,11 @@ function formatRelativeDate(iso) {
   if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
-  const diffDays = Math.floor((Date.now() - date.getTime()) / 86400000);
+  const diffMs = Date.now() - date.getTime();
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffDays = Math.floor(diffMs / 86400000);
   if (diffDays <= 0) return '今天';
   if (diffDays < 30) return `${diffDays} 天前`;
   if (diffDays < 365) return `${Math.floor(diffDays / 30)} 个月前`;
@@ -271,6 +333,20 @@ function getDedupKey(project) {
   return `name:${String(project.name || '').trim().toLowerCase()}`;
 }
 
+function normalizeLicense(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value === 'NOASSERTION') return '';
+  return value;
+}
+
+function getAuthHeaders(token = state.account.token) {
+  const headers = { Accept: 'application/vnd.github+json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 function showToast(message, options = {}) {
   const toast = document.createElement('div');
   toast.className = 'toast';
@@ -300,14 +376,8 @@ function showToast(message, options = {}) {
 }
 
 /* ==========================================================================
-   Persistence & Smart Repo Sync
+   Persistence (Per-Account Isolated Storage + Demo Mode Repo Seed)
    ========================================================================== */
-
-function normalizeLicense(raw) {
-  const value = String(raw || '').trim();
-  if (!value || value === 'NOASSERTION') return '';
-  return value;
-}
 
 function normalizeDataset(raw) {
   const projects = Array.isArray(raw?.projects)
@@ -332,6 +402,7 @@ function normalizeDataset(raw) {
           pushedAt: String(p.pushedAt || '').trim(),
           archived: Boolean(p.archived),
           pinned: Boolean(p.pinned),
+          source: String(p.source || '').trim(),
           addedAt: p.addedAt || new Date().toISOString(),
         };
       })
@@ -344,11 +415,16 @@ function normalizeDataset(raw) {
     }
   }
 
+  const dismissedRepos = Array.isArray(raw?.dismissedRepos)
+    ? [...new Set(raw.dismissedRepos.map((r) => String(r || '').trim().toLowerCase()).filter(Boolean))]
+    : [];
+
   return {
     version: 2,
     updatedAt: String(raw?.updatedAt || ''),
     categories: [...categorySet],
     projects,
+    dismissedRepos,
   };
 }
 
@@ -358,23 +434,84 @@ function buildExportPayload() {
     updatedAt: new Date().toISOString(),
     categories: state.categories,
     projects: state.projects,
+    ...(state.account.username ? { dismissedRepos: state.dismissedRepos } : {}),
   };
 }
 
+function updateAccountButtonUI() {
+  if (state.account.username) {
+    el.accountBtnLabel.textContent = `@${state.account.username}`;
+    el.btnAccount.classList.add('is-bound');
+    el.btnAccount.title = `已绑定 @${state.account.username}，点击管理同步`;
+    el.inputStarUsername.value = state.account.username;
+  } else {
+    el.accountBtnLabel.textContent = '绑定账号';
+    el.btnAccount.classList.remove('is-bound');
+    el.btnAccount.title = '绑定或切换我的 GitHub 账号';
+  }
+}
+
 function updateStorageHint() {
+  if (state.account.username) {
+    if (state.account.isSyncingStars) {
+      el.storageHint.textContent = `正在同步 @${state.account.username} 的 GitHub Star…`;
+      el.storageHint.classList.remove('dirty');
+      return;
+    }
+    const syncPart = state.account.lastStarSyncAt
+      ? `Star 同步于 ${formatRelativeDate(state.account.lastStarSyncAt)}`
+      : '等待首次同步 Star';
+    const cloudPart = state.account.token
+      ? state.account.gistId
+        ? '已连接私有 Gist 云同步'
+        : '已配置 Token（可同步私有 Gist）'
+      : '仅保存在当前浏览器';
+    el.storageHint.textContent = `@${state.account.username} 专属收藏 / ${syncPart} / ${cloudPart}`;
+    el.storageHint.classList.remove('dirty');
+    return;
+  }
+
   if (state.hasLocalChanges) {
-    el.storageHint.textContent = '含浏览器本地修改，可通过右上角「备份」导出至 data/projects.json';
+    el.storageHint.textContent = '示例模式（含本地修改），绑定账号可拥有独立收藏';
     el.storageHint.classList.add('dirty');
   } else {
-    el.storageHint.textContent = '当前与仓库 data/projects.json 同步';
+    el.storageHint.textContent = '示例模式（来自仓库 data/projects.json），绑定账号后自动收藏你的 Star';
     el.storageHint.classList.remove('dirty');
   }
 }
 
-function saveLocalChanges() {
+function saveLocalChanges(options = {}) {
+  const now = new Date().toISOString();
+  state.account.updatedAt = now;
+
+  if (state.account.username) {
+    const userPayload = {
+      version: 2,
+      updatedAt: now,
+      categories: state.categories,
+      projects: state.projects,
+      dismissedRepos: state.dismissedRepos,
+      autoSync: state.account.autoSync,
+      gistId: state.account.gistId,
+      gistUrl: state.account.gistUrl,
+      lastStarSyncAt: state.account.lastStarSyncAt,
+      lastGistSyncAt: state.account.lastGistSyncAt,
+    };
+    const ok = storageSet(getUserDataKey(state.account.username), JSON.stringify(userPayload));
+    if (!ok) {
+      showToast('浏览器本地存储不可用或已满，请及时导出 JSON 备份');
+    }
+    updateStorageHint();
+    if (!options.skipGistPush && state.account.token) {
+      scheduleGistPush();
+    }
+    return;
+  }
+
   state.hasLocalChanges = true;
   const payload = {
     ...buildExportPayload(),
+    updatedAt: now,
     dirty: true,
     baseUpdatedAt: state.baseUpdatedAt,
   };
@@ -385,7 +522,7 @@ function saveLocalChanges() {
   updateStorageHint();
 }
 
-function clearLocalChanges(repoUpdatedAt = '') {
+function clearDemoLocalChanges(repoUpdatedAt = '') {
   state.hasLocalChanges = false;
   state.baseUpdatedAt = repoUpdatedAt;
   state.pendingRemoteSeed = null;
@@ -428,13 +565,60 @@ function isRemoteNewer(remoteUpdatedAt, baseUpdatedAt) {
   return remoteTime > baseTime;
 }
 
-async function loadInitialData() {
+function loadUserAccountFromStorage(username) {
+  const cleanUser = username.trim();
+  state.account.username = cleanUser;
+  state.account.token = storageGet(getUserTokenKey(cleanUser)) || '';
+  state.pendingRemoteSeed = null;
+  state.hasLocalChanges = false;
+  el.syncBanner.hidden = true;
+
+  const raw = storageGet(getUserDataKey(cleanUser));
+  if (raw) {
+    try {
+      const parsedRaw = JSON.parse(raw);
+      const normalized = normalizeDataset(parsedRaw);
+      state.categories = normalized.categories.length > 0 ? normalized.categories : [...DEFAULT_CATEGORIES];
+      state.projects = normalized.projects;
+      state.dismissedRepos = normalized.dismissedRepos;
+      state.account.autoSync = parsedRaw.autoSync !== undefined ? Boolean(parsedRaw.autoSync) : true;
+      state.account.gistId = String(parsedRaw.gistId || '');
+      state.account.gistUrl = sanitizeUrl(parsedRaw.gistUrl);
+      state.account.lastStarSyncAt = String(parsedRaw.lastStarSyncAt || '');
+      state.account.lastGistSyncAt = String(parsedRaw.lastGistSyncAt || '');
+      state.account.updatedAt = String(parsedRaw.updatedAt || '');
+      return true;
+    } catch {
+      // Corrupt data: start fresh
+    }
+  }
+
+  state.categories = [...DEFAULT_CATEGORIES];
+  state.projects = [];
+  state.dismissedRepos = [];
+  state.account.autoSync = true;
+  state.account.gistId = '';
+  state.account.gistUrl = '';
+  state.account.lastStarSyncAt = '';
+  state.account.lastGistSyncAt = '';
+  state.account.updatedAt = '';
+  return false;
+}
+
+async function loadDemoModeData() {
+  state.account.username = '';
+  state.account.token = '';
+  state.account.gistId = '';
+  state.account.gistUrl = '';
+  state.account.lastStarSyncAt = '';
+  state.account.lastGistSyncAt = '';
+  state.dismissedRepos = [];
+
   let localPayload = null;
   const saved = storageGet(STORAGE_KEY);
   if (saved) {
     try {
       const parsedRaw = JSON.parse(saved);
-      // Treat legacy v1 entries (without explicit dirty flag) as local edits so user data is never silently lost
       if (parsedRaw && Array.isArray(parsedRaw.projects)) {
         const normalized = normalizeDataset(parsedRaw);
         localPayload = {
@@ -468,7 +652,6 @@ async function loadInitialData() {
       el.syncBanner.hidden = false;
     }
   } else if (remoteSeed) {
-    // Read-only visit: always show latest repo seed without pinning it in localStorage
     state.categories = remoteSeed.categories;
     state.projects = remoteSeed.projects;
     state.hasLocalChanges = false;
@@ -477,13 +660,527 @@ async function loadInitialData() {
       storageRemove(STORAGE_KEY);
     }
   } else {
-    state.categories = ['开发工具', 'AI 与自动化', '效率与自托管', '前端与设计'];
+    state.categories = [...DEFAULT_CATEGORIES];
     state.projects = [];
     state.hasLocalChanges = false;
   }
+}
 
+async function loadInitialData() {
+  const activeUser = storageGet(ACTIVE_USER_KEY);
+  if (activeUser) {
+    loadUserAccountFromStorage(activeUser);
+    updateAccountButtonUI();
+    updateStorageHint();
+    renderAll();
+
+    // If token is configured, try pulling newer collection from private Gist first
+    if (state.account.token) {
+      await pullFromGist({ silent: true, mergeIfNewer: true });
+    }
+    if (state.account.autoSync) {
+      syncUserStars({ silent: true, force: true });
+    }
+    return;
+  }
+
+  await loadDemoModeData();
+  updateAccountButtonUI();
   updateStorageHint();
   renderAll();
+
+  // First-time onboarding prompt (user can bind their own GitHub or skip to demo)
+  if (!storageGet(SKIP_ONBOARD_KEY)) {
+    openAccountModal({ onboarding: true });
+  }
+}
+
+/* ==========================================================================
+   GitHub Star Auto-Sync Engine
+   ========================================================================== */
+
+async function fetchUserStarredRepos(username, token) {
+  const headers = getAuthHeaders(token);
+  let useAuthenticatedEndpoint = false;
+
+  if (token) {
+    try {
+      const meRes = await fetch('https://api.github.com/user', { headers });
+      if (meRes.ok) {
+        const me = await meRes.json();
+        if (me?.login && me.login.toLowerCase() === username.toLowerCase()) {
+          useAuthenticatedEndpoint = true;
+        }
+      }
+    } catch {
+      // Fallback to public endpoint
+    }
+  }
+
+  const baseUrl = useAuthenticatedEndpoint
+    ? 'https://api.github.com/user/starred?sort=created&direction=desc&per_page=100'
+    : `https://api.github.com/users/${encodeURIComponent(username)}/starred?sort=created&direction=desc&per_page=100`;
+
+  const starHeaders = {
+    ...headers,
+    Accept: 'application/vnd.github.star+json',
+  };
+
+  const results = [];
+  for (let page = 1; page <= 3; page++) {
+    const res = await fetch(`${baseUrl}&page=${page}`, { headers: starHeaders });
+    if (res.status === 404) {
+      throw new Error(`未找到 GitHub 用户「${username}」。`);
+    }
+    if (res.status === 401) {
+      throw new Error('GitHub Token 无效或已过期，请检查或留空仅同步公开 Star。');
+    }
+    if (res.status === 403) {
+      const err = new Error('GitHub API 请求频率已达上限，请稍后再试（填入 Token 可提升至 5000 次/小时）。');
+      err.rateLimited = true;
+      throw err;
+    }
+    if (!res.ok) {
+      throw new Error(`读取 Star 失败 (HTTP ${res.status})`);
+    }
+    const batch = await res.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    for (const item of batch) {
+      const repo = item.repo || item;
+      const starredAt = item.starred_at || '';
+      if (repo && repo.full_name) {
+        results.push({ repo, starredAt });
+      }
+    }
+    if (batch.length < 100) break;
+  }
+
+  return results;
+}
+
+async function syncUserStars(options = {}) {
+  const { silent = false, force = false } = options;
+  const username = state.account.username;
+  if (!username) return;
+  if (state.account.isSyncingStars) return;
+
+  const nowTs = Date.now();
+  if (!force && nowTs - state.lastStarCheckTs < STAR_SYNC_COOLDOWN_MS) {
+    return;
+  }
+  state.lastStarCheckTs = nowTs;
+  state.account.isSyncingStars = true;
+  updateStorageHint();
+  updateAccountModalUI();
+
+  try {
+    const starred = await fetchUserStarredRepos(username, state.account.token);
+    const dismissedSet = new Set(state.dismissedRepos);
+    const byKey = new Map(state.projects.map((p) => [getDedupKey(p), p]));
+
+    let added = 0;
+    let updated = 0;
+
+    for (const { repo: r, starredAt } of starred) {
+      const repoKey = `repo:${r.full_name.toLowerCase()}`;
+      const existing = byKey.get(repoKey);
+
+      if (existing) {
+        // Keep user's category, summary, tags, status & pin; refresh live repo metadata only
+        let changed = false;
+        if (typeof r.stargazers_count === 'number' && existing.stars !== r.stargazers_count) {
+          existing.stars = r.stargazers_count;
+          changed = true;
+        }
+        if (r.language && existing.language !== r.language) {
+          existing.language = r.language;
+          changed = true;
+        }
+        if (r.pushed_at && existing.pushedAt !== r.pushed_at) {
+          existing.pushedAt = r.pushed_at;
+          changed = true;
+        }
+        const lic = normalizeLicense(r.license?.spdx_id);
+        if (lic && existing.license !== lic) {
+          existing.license = lic;
+          changed = true;
+        }
+        if (Boolean(r.archived) !== existing.archived) {
+          existing.archived = Boolean(r.archived);
+          changed = true;
+        }
+        if (!existing.homepage && r.homepage) {
+          existing.homepage = sanitizeUrl(r.homepage);
+          changed = true;
+        }
+        if (changed) updated++;
+        continue;
+      }
+
+      if (dismissedSet.has(r.full_name.toLowerCase())) {
+        continue;
+      }
+
+      const newProject = {
+        id: generateId(),
+        name: r.name || r.full_name,
+        repo: r.full_name,
+        url: sanitizeUrl(r.html_url),
+        homepage: sanitizeUrl(r.homepage),
+        category: UNCATEGORIZED,
+        summary: String(r.description || '').trim() || '来自 GitHub Star 自动收藏，待补充简介。',
+        tags: Array.isArray(r.topics) ? r.topics.slice(0, 5) : [],
+        language: r.language || '',
+        stars: Number(r.stargazers_count) || 0,
+        status: 'todo',
+        license: normalizeLicense(r.license?.spdx_id),
+        pushedAt: r.pushed_at || '',
+        archived: Boolean(r.archived),
+        pinned: false,
+        source: 'star',
+        addedAt: starredAt || new Date().toISOString(),
+      };
+      state.projects.unshift(newProject);
+      byKey.set(repoKey, newProject);
+      added++;
+    }
+
+    state.account.lastStarSyncAt = new Date().toISOString();
+    saveLocalChanges({ skipGistPush: added === 0 && updated === 0 });
+    if (added > 0 || updated > 0) {
+      renderAll();
+    }
+
+    if (added > 0) {
+      showToast(`已自动收藏 ${added} 个新 Star 项目`);
+    } else if (!silent) {
+      showToast(`Star 已是最新（扫描 ${starred.length} 项）`);
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(err.message || '同步 Star 失败');
+    } else {
+      console.warn('Auto Star sync skipped:', err.message);
+    }
+  } finally {
+    state.account.isSyncingStars = false;
+    updateStorageHint();
+    updateAccountModalUI();
+  }
+}
+
+/* ==========================================================================
+   Optional Private GitHub Gist Cross-Device Sync
+   ========================================================================== */
+
+function scheduleGistPush() {
+  if (!state.account.token || !state.account.username) return;
+  if (state.gistPushTimer) clearTimeout(state.gistPushTimer);
+  state.gistPushTimer = setTimeout(() => {
+    pushToGist({ silent: true });
+  }, GIST_PUSH_DEBOUNCE_MS);
+}
+
+async function findExistingGistId(token) {
+  const res = await fetch('https://api.github.com/gists?per_page=100', {
+    headers: getAuthHeaders(token),
+  });
+  if (!res.ok) {
+    throw new Error(`查询 Gist 失败 (HTTP ${res.status})`);
+  }
+  const gists = await res.json();
+  if (!Array.isArray(gists)) return '';
+  const match = gists.find(
+    (g) => g.files && Object.prototype.hasOwnProperty.call(g.files, GIST_FILENAME)
+  );
+  if (match) {
+    state.account.gistUrl = sanitizeUrl(match.html_url);
+    return match.id;
+  }
+  return '';
+}
+
+async function pushToGist(options = {}) {
+  const { silent = false } = options;
+  const token = state.account.token;
+  if (!token || !state.account.username) return;
+  if (state.account.isSyncingGist) return;
+
+  state.account.isSyncingGist = true;
+  setGistStatus('正在上传到私有 Gist…', '');
+
+  try {
+    let gistId = state.account.gistId;
+    if (!gistId) {
+      gistId = await findExistingGistId(token);
+      state.account.gistId = gistId;
+    }
+
+    const bodyContent = JSON.stringify(
+      {
+        version: 2,
+        username: state.account.username,
+        updatedAt: state.account.updatedAt || new Date().toISOString(),
+        categories: state.categories,
+        projects: state.projects,
+        dismissedRepos: state.dismissedRepos,
+      },
+      null,
+      2
+    );
+
+    const endpoint = gistId
+      ? `https://api.github.com/gists/${gistId}`
+      : 'https://api.github.com/gists';
+    const method = gistId ? 'PATCH' : 'POST';
+
+    const res = await fetch(endpoint, {
+      method,
+      headers: {
+        ...getAuthHeaders(token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        description: GIST_DESCRIPTION,
+        public: false,
+        files: {
+          [GIST_FILENAME]: { content: bodyContent },
+        },
+      }),
+    });
+
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      throw new Error('Gist 写入失败，请确认 Token 有效且已勾选 gist 权限。');
+    }
+    if (!res.ok) {
+      throw new Error(`Gist 上传失败 (HTTP ${res.status})`);
+    }
+
+    const data = await res.json();
+    state.account.gistId = data.id;
+    state.account.gistUrl = sanitizeUrl(data.html_url);
+    state.account.lastGistSyncAt = new Date().toISOString();
+    saveLocalChanges({ skipGistPush: true });
+    updateAccountModalUI();
+    setGistStatus(`已同步到私有 Gist（${formatRelativeDate(state.account.lastGistSyncAt)}）`, 'status-ok');
+    if (!silent) showToast('已上传到私有 Gist');
+  } catch (err) {
+    setGistStatus(err.message || 'Gist 同步失败', 'status-err');
+    if (!silent) showToast(err.message || 'Gist 同步失败');
+  } finally {
+    state.account.isSyncingGist = false;
+  }
+}
+
+async function pullFromGist(options = {}) {
+  const { silent = false, mergeIfNewer = false } = options;
+  const token = state.account.token;
+  if (!token || !state.account.username) return;
+  if (state.account.isSyncingGist) return;
+
+  state.account.isSyncingGist = true;
+  setGistStatus('正在检查私有 Gist…', '');
+
+  try {
+    let gistId = state.account.gistId;
+    if (!gistId) {
+      gistId = await findExistingGistId(token);
+      state.account.gistId = gistId;
+    }
+
+    if (!gistId) {
+      setGistStatus('尚未创建私有 Gist，点击「上传私有 Gist」即可开启跨设备同步。', '');
+      if (!silent) showToast('未找到已有私有 Gist，请先上传');
+      return;
+    }
+
+    const res = await fetch(`https://api.github.com/gists/${gistId}`, {
+      headers: getAuthHeaders(token),
+    });
+    if (!res.ok) {
+      throw new Error(`读取 Gist 失败 (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    state.account.gistUrl = sanitizeUrl(data.html_url);
+    const file = data.files?.[GIST_FILENAME];
+    if (!file || !file.content) {
+      throw new Error('Gist 中未找到 zaji-collection.json 文件。');
+    }
+
+    const remote = normalizeDataset(JSON.parse(file.content));
+    const remoteIsNewer = isRemoteNewer(remote.updatedAt, state.account.updatedAt);
+
+    if (mergeIfNewer && !remoteIsNewer && state.projects.length > 0) {
+      setGistStatus('当前已是与私有 Gist 一致的最新版本', 'status-ok');
+      return;
+    }
+
+    if (mergeIfNewer && state.projects.length > 0) {
+      const { added, categories } = mergeDatasets(
+        state.projects,
+        remote.projects,
+        state.categories,
+        remote.categories
+      );
+      state.categories = categories;
+      state.dismissedRepos = [...new Set([...state.dismissedRepos, ...remote.dismissedRepos])];
+      state.account.lastGistSyncAt = new Date().toISOString();
+      saveLocalChanges({ skipGistPush: true });
+      renderAll();
+      setGistStatus(`已从私有 Gist 合并更新（新增 ${added} 项）`, 'status-ok');
+      if (added > 0) showToast(`已从私有 Gist 同步 ${added} 个项目`);
+      return;
+    }
+
+    state.categories = remote.categories.length > 0 ? remote.categories : [...DEFAULT_CATEGORIES];
+    state.projects = remote.projects;
+    state.dismissedRepos = remote.dismissedRepos;
+    state.account.lastGistSyncAt = new Date().toISOString();
+    saveLocalChanges({ skipGistPush: true });
+    renderAll();
+    updateAccountModalUI();
+    setGistStatus(`已从私有 Gist 拉取 ${remote.projects.length} 个项目`, 'status-ok');
+    if (!silent) showToast(`已从私有 Gist 拉取 ${remote.projects.length} 个项目`);
+  } catch (err) {
+    setGistStatus(err.message || 'Gist 拉取失败', 'status-err');
+    if (!silent) showToast(err.message || 'Gist 拉取失败');
+  } finally {
+    state.account.isSyncingGist = false;
+  }
+}
+
+function setGistStatus(text, cls) {
+  if (!el.accountGistStatus) return;
+  el.accountGistStatus.hidden = !text;
+  el.accountGistStatus.textContent = text;
+  el.accountGistStatus.className = cls ? `field-hint ${cls}` : 'field-hint';
+}
+
+/* ==========================================================================
+   Account Modal UI & Actions
+   ========================================================================== */
+
+function updateAccountModalUI() {
+  const isBound = Boolean(state.account.username);
+  el.accountStatusCard.hidden = !isBound;
+  el.btnAccountSkip.hidden = isBound;
+
+  if (isBound) {
+    el.accountCurrentName.textContent = `@${state.account.username}`;
+    el.accountSyncMeta.textContent = state.account.isSyncingStars
+      ? '正在从 GitHub 同步 Star…'
+      : state.account.lastStarSyncAt
+        ? `上次同步 Star：${formatRelativeDate(state.account.lastStarSyncAt)}（自动同步已${state.account.autoSync ? '开启' : '关闭'}）`
+        : `自动同步已${state.account.autoSync ? '开启' : '关闭'}，尚未完成首次同步`;
+    el.btnSyncStarsNow.disabled = state.account.isSyncingStars;
+    el.btnSyncStarsNow.textContent = state.account.isSyncingStars ? '同步中…' : '立即同步 Star';
+
+    const hasToken = Boolean(state.account.token);
+    el.btnGistPush.hidden = !hasToken;
+    el.btnGistPull.hidden = !hasToken;
+    if (hasToken && state.account.gistUrl) {
+      el.linkAccountGist.href = state.account.gistUrl;
+      el.linkAccountGist.hidden = false;
+    } else {
+      el.linkAccountGist.hidden = true;
+    }
+
+    if (state.dismissedRepos.length > 0) {
+      el.accountDismissedRow.hidden = false;
+      el.accountDismissedCount.textContent = `已忽略 ${state.dismissedRepos.length} 个删除过的 Star 仓库（不再自动加回）`;
+    } else {
+      el.accountDismissedRow.hidden = true;
+    }
+
+    el.inputAccountUsername.value = state.account.username;
+    el.inputAccountToken.value = state.account.token;
+    el.inputAccountAutosync.checked = state.account.autoSync;
+    el.btnAccountSubmit.textContent = '保存设置并同步';
+  } else {
+    el.inputAccountUsername.value = '';
+    el.inputAccountToken.value = '';
+    el.inputAccountAutosync.checked = true;
+    el.btnAccountSubmit.textContent = '绑定并同步 Star';
+  }
+}
+
+function openAccountModal(options = {}) {
+  el.accountFormStatus.hidden = true;
+  if (!options.onboarding) {
+    setGistStatus('', '');
+  }
+  updateAccountModalUI();
+  openModal(el.accountModal);
+  if (!state.account.username) {
+    el.inputAccountUsername.focus();
+  }
+}
+
+async function handleBindAccount(event) {
+  event.preventDefault();
+  const username = el.inputAccountUsername.value.trim().replace(/^@/, '');
+  if (!username || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(username)) {
+    el.accountFormStatus.hidden = false;
+    el.accountFormStatus.className = 'field-hint status-err';
+    el.accountFormStatus.textContent = '请输入有效的 GitHub 用户名（仅限字母、数字和连字符）。';
+    el.inputAccountUsername.focus();
+    return;
+  }
+
+  const token = el.inputAccountToken.value.trim();
+  const autoSync = el.inputAccountAutosync.checked;
+
+  const switchingUser = state.account.username.toLowerCase() !== username.toLowerCase();
+  if (switchingUser) {
+    loadUserAccountFromStorage(username);
+  }
+
+  state.account.token = token;
+  state.account.autoSync = autoSync;
+  storageSet(ACTIVE_USER_KEY, username);
+  storageRemove(SKIP_ONBOARD_KEY);
+
+  if (token) {
+    storageSet(getUserTokenKey(username), token);
+  } else {
+    storageRemove(getUserTokenKey(username));
+  }
+
+  saveLocalChanges({ skipGistPush: true });
+  updateAccountButtonUI();
+  updateStorageHint();
+  renderAll();
+
+  el.btnAccountSubmit.disabled = true;
+  el.accountFormStatus.hidden = false;
+  el.accountFormStatus.className = 'field-hint';
+  el.accountFormStatus.textContent = '正在连接 GitHub 并同步你的 Star…';
+
+  if (token) {
+    await pullFromGist({ silent: true, mergeIfNewer: true });
+  }
+  await syncUserStars({ silent: false, force: true });
+
+  el.btnAccountSubmit.disabled = false;
+  el.accountFormStatus.className = 'field-hint status-ok';
+  el.accountFormStatus.textContent = `已绑定 @${username}，当前共 ${state.projects.length} 个收藏项目。`;
+  updateAccountModalUI();
+}
+
+async function handleLogoutAccount() {
+  if (state.account.username) {
+    storageRemove(getUserTokenKey(state.account.username));
+  }
+  storageRemove(ACTIVE_USER_KEY);
+  storageSet(SKIP_ONBOARD_KEY, '1');
+  if (state.gistPushTimer) clearTimeout(state.gistPushTimer);
+
+  await loadDemoModeData();
+  updateAccountButtonUI();
+  updateStorageHint();
+  updateAccountModalUI();
+  renderAll();
+  showToast('已退出账号，切换回示例列表');
 }
 
 /* ==========================================================================
@@ -686,8 +1383,12 @@ function renderProjects() {
     el.projectsContainer.innerHTML = '';
     el.emptyState.hidden = false;
     if (total === 0) {
-      el.emptyTitle.textContent = '还没有收藏任何项目';
-      el.emptyDesc.textContent = '点击「添加项目」，粘贴 GitHub 链接即可自动抓取信息并归档。';
+      el.emptyTitle.textContent = state.account.username
+        ? `@${state.account.username} 还没有收藏项目`
+        : '还没有收藏任何项目';
+      el.emptyDesc.textContent = state.account.username
+        ? '在 GitHub 点一个 Star 后切回此页会自动收藏，或点击「添加项目」手动录入。'
+        : '点击「添加项目」，粘贴 GitHub 链接即可自动抓取信息并归档。';
       el.btnEmptyReset.hidden = true;
     } else {
       el.emptyTitle.textContent = '没有找到匹配的项目';
@@ -723,6 +1424,9 @@ function renderProjects() {
           ? `<span class="status-badge status-${escapeHtml(p.status)}">${escapeHtml(STATUS_LABELS[p.status])}</span>`
           : '';
 
+      const sourceBadge =
+        p.source === 'star' ? `<span class="star-source-badge" title="来自 GitHub Star 自动收藏">Star</span>` : '';
+
       const healthParts = [];
       if (p.pushedAt) {
         const rel = formatRelativeDate(p.pushedAt);
@@ -755,6 +1459,7 @@ function renderProjects() {
               ${p.pinned ? `<span class="pin-plate" title="已置顶">置顶</span>` : ''}
               ${p.archived ? `<span class="archived-badge" title="GitHub 仓库已归档">已归档</span>` : ''}
               ${statusHtml}
+              ${sourceBadge}
               <h2 class="card-title">
                 <a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.name)}</a>
               </h2>
@@ -831,7 +1536,9 @@ function renderAll() {
    ========================================================================== */
 
 function getOpenModal() {
-  return [el.projectModal, el.categoryModal, el.dataModal].find((m) => !m.hidden) || null;
+  return (
+    [el.accountModal, el.projectModal, el.categoryModal, el.dataModal].find((m) => !m.hidden) || null
+  );
 }
 
 function openModal(modalEl) {
@@ -961,13 +1668,13 @@ function openEditProjectModal(id) {
 
 async function fetchGithubRepoJson(owner, repo) {
   const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-    headers: { Accept: 'application/vnd.github+json' },
+    headers: getAuthHeaders(),
   });
   if (res.status === 404) {
     throw new Error('未找到该公开仓库，请检查仓库名或是否为私有仓库。');
   }
   if (res.status === 403) {
-    const err = new Error('GitHub API 匿名请求频率已达上限（60 次/小时），请稍后再试。');
+    const err = new Error('GitHub API 请求频率已达上限，请稍后再试（可在账号设置中填写 Token 提额）。');
     err.rateLimited = true;
     throw err;
   }
@@ -1074,6 +1781,7 @@ function handleSaveProject(event) {
   }
 
   const pushedDate = el.fieldPushedAt.value ? `${el.fieldPushedAt.value}T00:00:00.000Z` : '';
+  const existing = editingId ? state.projects.find((p) => p.id === editingId) : null;
 
   const payload = {
     id: editingId || generateId(),
@@ -1091,18 +1799,21 @@ function handleSaveProject(event) {
     pushedAt: pushedDate,
     archived: el.fieldArchived.checked,
     pinned: el.fieldPinned.checked,
-    addedAt: new Date().toISOString(),
+    source: existing ? existing.source : '',
+    addedAt: existing ? existing.addedAt : new Date().toISOString(),
   };
 
-  if (editingId) {
+  if (existing) {
     const idx = state.projects.findIndex((p) => p.id === editingId);
-    if (idx !== -1) {
-      payload.addedAt = state.projects[idx].addedAt;
-      state.projects[idx] = payload;
-    }
+    if (idx !== -1) state.projects[idx] = payload;
     showToast(`已更新「${name}」`);
   } else {
     state.projects.unshift(payload);
+    if (payload.repo) {
+      state.dismissedRepos = state.dismissedRepos.filter(
+        (r) => r !== payload.repo.toLowerCase()
+      );
+    }
     showToast(`已添加「${name}」`);
   }
 
@@ -1129,6 +1840,15 @@ function handleDeleteProject(id) {
   if (idx === -1) return;
 
   const [removed] = state.projects.splice(idx, 1);
+  const removedRepoLower = removed.repo ? removed.repo.toLowerCase() : '';
+  const addedToDismissed =
+    Boolean(state.account.username && removedRepoLower) &&
+    !state.dismissedRepos.includes(removedRepoLower);
+
+  if (addedToDismissed) {
+    state.dismissedRepos.push(removedRepoLower);
+  }
+
   saveLocalChanges();
   renderAll();
 
@@ -1136,6 +1856,9 @@ function handleDeleteProject(id) {
     duration: 4800,
     undoAction: () => {
       state.projects.splice(idx, 0, removed);
+      if (addedToDismissed) {
+        state.dismissedRepos = state.dismissedRepos.filter((r) => r !== removedRepoLower);
+      }
       saveLocalChanges();
       renderAll();
       showToast(`已恢复「${removed.name}」`);
@@ -1261,7 +1984,7 @@ function handleDeleteCategory(catName) {
 }
 
 /* ==========================================================================
-   Batch GitHub Operations (Star Import & Metadata Refresh)
+   Batch GitHub Operations (Manual Star Import & Metadata Refresh)
    ========================================================================== */
 
 async function handleImportPublicStars(event) {
@@ -1273,48 +1996,32 @@ async function handleImportPublicStars(event) {
   el.btnImportStars.textContent = '导入中…';
   el.starImportStatus.hidden = false;
   el.starImportStatus.className = 'field-hint';
-  el.starImportStatus.textContent = `正在读取 ${username} 的公开 Star 列表…`;
+  el.starImportStatus.textContent = `正在读取 ${username} 的 Star 列表…`;
 
   try {
-    const imported = [];
-    for (let page = 1; page <= 3; page++) {
-      const res = await fetch(
-        `https://api.github.com/users/${encodeURIComponent(username)}/starred?per_page=100&page=${page}`,
-        { headers: { Accept: 'application/vnd.github+json' } }
-      );
-      if (res.status === 404) {
-        throw new Error(`未找到 GitHub 用户「${username}」。`);
-      }
-      if (res.status === 403) {
-        throw new Error('GitHub API 匿名请求频率已达上限，请稍后再试。');
-      }
-      if (!res.ok) {
-        throw new Error(`请求失败 (HTTP ${res.status})`);
-      }
-      const batch = await res.json();
-      if (!Array.isArray(batch) || batch.length === 0) break;
-      for (const r of batch) {
-        imported.push({
-          id: generateId(),
-          name: r.name || r.full_name,
-          repo: r.full_name,
-          url: sanitizeUrl(r.html_url),
-          homepage: sanitizeUrl(r.homepage),
-          category: UNCATEGORIZED,
-          summary: String(r.description || '').trim() || '从 GitHub Star 导入，待补充简介。',
-          tags: Array.isArray(r.topics) ? r.topics.slice(0, 5) : [],
-          language: r.language || '',
-          stars: Number(r.stargazers_count) || 0,
-          status: 'todo',
-          license: normalizeLicense(r.license?.spdx_id),
-          pushedAt: r.pushed_at || '',
-          archived: Boolean(r.archived),
-          pinned: false,
-          addedAt: new Date().toISOString(),
-        });
-      }
-      if (batch.length < 100) break;
-    }
+    const starred = await fetchUserStarredRepos(
+      username,
+      username.toLowerCase() === state.account.username.toLowerCase() ? state.account.token : ''
+    );
+    const imported = starred.map(({ repo: r, starredAt }) => ({
+      id: generateId(),
+      name: r.name || r.full_name,
+      repo: r.full_name,
+      url: sanitizeUrl(r.html_url),
+      homepage: sanitizeUrl(r.homepage),
+      category: UNCATEGORIZED,
+      summary: String(r.description || '').trim() || '从 GitHub Star 导入，待补充简介。',
+      tags: Array.isArray(r.topics) ? r.topics.slice(0, 5) : [],
+      language: r.language || '',
+      stars: Number(r.stargazers_count) || 0,
+      status: 'todo',
+      license: normalizeLicense(r.license?.spdx_id),
+      pushedAt: r.pushed_at || '',
+      archived: Boolean(r.archived),
+      pinned: false,
+      source: 'star',
+      addedAt: starredAt || new Date().toISOString(),
+    }));
 
     const { added } = mergeDatasets(state.projects, imported, state.categories, []);
     if (added > 0) {
@@ -1380,7 +2087,7 @@ async function handleRefreshAllMetadata() {
   el.btnRefreshMeta.disabled = false;
   if (stoppedByLimit) {
     el.refreshMetaStatus.className = 'field-hint status-err';
-    el.refreshMetaStatus.textContent = `已刷新 ${updated} 项后触发 GitHub 匿名限流（60 次/小时），其余请稍后再试。`;
+    el.refreshMetaStatus.textContent = `已刷新 ${updated} 项后触发 GitHub 限流，其余请稍后再试。`;
   } else {
     el.refreshMetaStatus.className = 'field-hint status-ok';
     el.refreshMetaStatus.textContent = `刷新完成：成功 ${updated} 项${failed > 0 ? `，失败 ${failed} 项` : ''}。`;
@@ -1397,12 +2104,14 @@ function handleExportJson() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'projects.json';
+  a.download = state.account.username
+    ? `zaji-${state.account.username}.json`
+    : 'projects.json';
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  showToast('已下载 projects.json');
+  showToast('已下载 JSON 备份');
 }
 
 async function handleCopyJson() {
@@ -1424,6 +2133,9 @@ function handleImportFile(file, mode) {
       if (mode === 'replace') {
         state.categories = parsed.categories;
         state.projects = parsed.projects;
+        if (state.account.username && parsed.dismissedRepos.length > 0) {
+          state.dismissedRepos = parsed.dismissedRepos;
+        }
         showToast(`已覆盖导入 ${parsed.projects.length} 个项目`);
       } else {
         const { added, categories } = mergeDatasets(
@@ -1446,6 +2158,24 @@ function handleImportFile(file, mode) {
 }
 
 async function handleResetDefault() {
+  if (state.account.username) {
+    state.categories = [...DEFAULT_CATEGORIES];
+    state.projects = [];
+    state.dismissedRepos = [];
+    state.activeCategory = 'ALL';
+    state.activeStatus = 'ALL';
+    state.activeLanguage = 'ALL';
+    state.activeTag = null;
+    state.searchQuery = '';
+    el.searchInput.value = '';
+    el.statusSelect.value = 'ALL';
+    saveLocalChanges();
+    renderAll();
+    closeModal(el.dataModal);
+    showToast(`已清空 @${state.account.username} 的本地收藏`);
+    return;
+  }
+
   try {
     const seed = normalizeDataset(await fetchRepoSeed());
     state.categories = seed.categories;
@@ -1457,7 +2187,7 @@ async function handleResetDefault() {
     state.searchQuery = '';
     el.searchInput.value = '';
     el.statusSelect.value = 'ALL';
-    clearLocalChanges(seed.updatedAt);
+    clearDemoLocalChanges(seed.updatedAt);
     renderAll();
     closeModal(el.dataModal);
     showToast('已恢复为仓库默认数据');
@@ -1491,12 +2221,42 @@ function resetFilters() {
 
 function bindEvents() {
   el.btnThemeToggle.addEventListener('click', toggleTheme);
+  el.btnAccount.addEventListener('click', () => openAccountModal());
   el.btnAddProject.addEventListener('click', openAddProjectModal);
   el.btnEmptyAdd.addEventListener('click', openAddProjectModal);
   el.btnManageCategories.addEventListener('click', openCategoryModal);
   el.btnDataMenu.addEventListener('click', () => openModal(el.dataModal));
 
-  // Remote sync banner actions
+  // Account modal events
+  el.accountForm.addEventListener('submit', handleBindAccount);
+  el.btnAccountSkip.addEventListener('click', () => {
+    storageSet(SKIP_ONBOARD_KEY, '1');
+    closeModal(el.accountModal);
+  });
+  el.btnAccountLogout.addEventListener('click', handleLogoutAccount);
+  el.btnSyncStarsNow.addEventListener('click', () => syncUserStars({ silent: false, force: true }));
+  el.btnGistPush.addEventListener('click', () => pushToGist({ silent: false }));
+  el.btnGistPull.addEventListener('click', () => pullFromGist({ silent: false, mergeIfNewer: false }));
+  el.btnClearDismissed.addEventListener('click', () => {
+    state.dismissedRepos = [];
+    saveLocalChanges();
+    updateAccountModalUI();
+    showToast('已清空忽略列表，下次同步将重新收录');
+  });
+
+  // Auto-sync Star when user returns to this tab/window (throttled by STAR_SYNC_COOLDOWN_MS)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.account.username && state.account.autoSync) {
+      syncUserStars({ silent: true, force: false });
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (state.account.username && state.account.autoSync) {
+      syncUserStars({ silent: true, force: false });
+    }
+  });
+
+  // Remote sync banner actions (demo mode only)
   el.btnSyncMerge.addEventListener('click', () => {
     if (!state.pendingRemoteSeed) return;
     const { added, categories } = mergeDatasets(
@@ -1518,7 +2278,7 @@ function bindEvents() {
     if (!state.pendingRemoteSeed) return;
     state.categories = state.pendingRemoteSeed.categories;
     state.projects = state.pendingRemoteSeed.projects;
-    clearLocalChanges(state.pendingRemoteSeed.updatedAt);
+    clearDemoLocalChanges(state.pendingRemoteSeed.updatedAt);
     renderAll();
     showToast('已同步为仓库最新数据');
   });
@@ -1705,7 +2465,7 @@ function bindEvents() {
     });
   });
 
-  [el.projectModal, el.categoryModal, el.dataModal].forEach((modal) => {
+  [el.accountModal, el.projectModal, el.categoryModal, el.dataModal].forEach((modal) => {
     modal.addEventListener('click', (e) => {
       if (e.target === modal) closeModal(modal);
     });

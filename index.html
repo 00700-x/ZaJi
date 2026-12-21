@@ -55,6 +55,14 @@
         </div>
 
         <nav class="topbar-actions" aria-label="主操作">
+          <button type="button" id="btn-account" class="btn btn-nav" title="绑定或切换我的 GitHub 账号">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <circle cx="12" cy="8" r="4" />
+              <path d="M4 20c0-4 3.6-6 8-6s8 2 8 6" />
+            </svg>
+            <span id="account-btn-label" class="btn-label">绑定账号</span>
+          </button>
+
           <button type="button" id="btn-manage-categories" class="btn btn-nav" title="管理分类">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
               <path d="M3 6h7l2 2h9v11H3z" />
@@ -454,6 +462,83 @@
             <button type="button" id="btn-reset-default" class="btn btn-danger-ghost">恢复仓库默认</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Account Binding, Star Auto-Sync & Private Gist Sync -->
+  <div id="account-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="account-modal-title" hidden>
+    <div class="modal-panel modal-md">
+      <div class="modal-header">
+        <h2 id="account-modal-title">我的 GitHub 账户收藏</h2>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="account-modal" aria-label="关闭弹窗">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+            <path d="M18 6L6 18" /><path d="M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Active Account Status Card (shown when bound) -->
+        <div id="account-status-card" class="data-card" hidden>
+          <div class="account-head">
+            <div>
+              <h3 id="account-current-name">@username</h3>
+              <p id="account-sync-meta" class="field-hint">尚未同步 Star</p>
+            </div>
+            <button type="button" id="btn-account-logout" class="btn btn-danger-ghost btn-sm">退出账号</button>
+          </div>
+          <div class="data-card-btns">
+            <button type="button" id="btn-sync-stars-now" class="btn btn-primary btn-sm">立即同步 Star</button>
+            <button type="button" id="btn-gist-push" class="btn btn-secondary btn-sm" hidden>上传私有 Gist</button>
+            <button type="button" id="btn-gist-pull" class="btn btn-ghost btn-sm" hidden>从 Gist 拉取</button>
+            <a id="link-account-gist" class="card-ext-link" href="#" target="_blank" rel="noopener noreferrer" hidden>查看 Gist</a>
+          </div>
+          <p id="account-gist-status" class="field-hint" hidden></p>
+          <div id="account-dismissed-row" class="account-dismissed-row" hidden>
+            <span id="account-dismissed-count" class="field-hint"></span>
+            <button type="button" id="btn-clear-dismissed" class="btn btn-ghost btn-sm">恢复自动收录</button>
+          </div>
+        </div>
+
+        <!-- Bind / Switch Account Form -->
+        <form id="account-form" class="account-form">
+          <div class="form-group">
+            <label for="input-account-username">GitHub 用户名 <span class="req">*</span></label>
+            <input
+              type="text"
+              id="input-account-username"
+              placeholder="例如 octocat（绑定后只显示该账号的收藏）"
+              autocomplete="username"
+              required
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="input-account-token">GitHub Token（可选，用于跨设备同步与私有 Star）</label>
+            <input
+              type="password"
+              id="input-account-token"
+              placeholder="ghp_... 或 github_pat_...（仅保存在当前浏览器）"
+              autocomplete="off"
+            />
+            <p class="field-hint">
+              不填 Token 也能自动收藏公开 Star（仅本机保存）。填写勾选 <code>gist</code> 权限的 Token 后，可自动同步到你自己的私有 Gist，实现手机和电脑互通，并提升 API 限额。
+            </p>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="input-account-autosync" checked />
+            <span>打开网页或切回标签页时，自动检测并收藏我新点的 Star</span>
+          </label>
+
+          <p id="account-form-status" class="field-hint" hidden></p>
+
+          <div class="modal-footer account-footer">
+            <button type="button" id="btn-account-skip" class="btn btn-ghost">先看示例列表</button>
+            <button type="submit" id="btn-account-submit" class="btn btn-primary">绑定并同步 Star</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>

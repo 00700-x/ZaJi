@@ -856,12 +856,15 @@ async function syncUserStars(options = {}) {
     } else if (!silent) {
       showToast(`Star 已是最新（扫描 ${starred.length} 项）`);
     }
+    return { ok: true, added, updated, scanned: starred.length };
   } catch (err) {
+    const message = err.message || '同步 Star 失败';
     if (!silent) {
-      showToast(err.message || '同步 Star 失败');
+      showToast(message);
     } else {
-      console.warn('Auto Star sync skipped:', err.message);
+      console.warn('Auto Star sync skipped:', message);
     }
+    return { ok: false, error: message };
   } finally {
     state.account.isSyncingStars = false;
     updateStorageHint();
@@ -1159,11 +1162,16 @@ async function handleBindAccount(event) {
   if (token) {
     await pullFromGist({ silent: true, mergeIfNewer: true });
   }
-  await syncUserStars({ silent: false, force: true });
+  const syncResult = await syncUserStars({ silent: false, force: true });
 
   el.btnAccountSubmit.disabled = false;
-  el.accountFormStatus.className = 'field-hint status-ok';
-  el.accountFormStatus.textContent = `已绑定 @${username}，当前共 ${state.projects.length} 个收藏项目。`;
+  if (syncResult && syncResult.ok === false) {
+    el.accountFormStatus.className = 'field-hint status-err';
+    el.accountFormStatus.textContent = `已绑定 @${username}，但同步 Star 失败：${syncResult.error}`;
+  } else {
+    el.accountFormStatus.className = 'field-hint status-ok';
+    el.accountFormStatus.textContent = `已绑定 @${username}，当前共 ${state.projects.length} 个收藏项目。`;
+  }
   updateAccountModalUI();
 }
 
